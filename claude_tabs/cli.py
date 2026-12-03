@@ -241,6 +241,9 @@ def _print_plan(plan: dict) -> None:
             _print_group(k + 1, [w["tabs"][i] for i in leaves(tree)], _plan_pane, current)
         if w.get("shells_dropped"):
             print(f"  оболочки ({w['shells_dropped']}) не открываю: {w['shells_reason']}")
+        if w.get("layout_exact") is False:
+            print("  порядок панелей внутри некоторых вкладок этого окна восстановлен по догадке: в момент снимка\n"
+                  "  Konsole не подтвердил, какая сессия в какой панели (состав вкладок при этом верный)")
     if plan["skipped"]:
         print("\nПропускаю:")
         for t in plan["skipped"]:

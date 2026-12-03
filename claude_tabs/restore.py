@@ -105,6 +105,7 @@ def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool 
             continue
         windows.append({"source_window": wi, "current_index": current_new if current_new is not None else len(panes) - 1,
                         "tabs": panes, "layout": _plan_layout(w, index_of), "shells_dropped": shells_dropped,
+                        "layout_exact": w.get("layout_exact", True),
                         "shells_reason": "окно ещё открыто" if alive else ("уже открывались" if skip_shells else None)})
 
     extra_panes = [p for p in (claude_pane(t) for t in (extra or []) if t.get("kind") == "claude") if p]

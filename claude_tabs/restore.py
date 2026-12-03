@@ -291,13 +291,13 @@ def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen
             LOG.info("запускаю окно %s: %s", wi + 1, " ".join(shlex.quote(a) for a in argv))
             child = popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
                           stdout=log_fh, stderr=log_fh, env=os.environ.copy())
-            info = {"window": wi, "pid": child.pid, "service": None, "pane_sessions": None,
+            info = {"window": wi, "pid": child.pid, "service": None, "window_path": None, "pane_sessions": None,
                     "layout_ok": not split, "problems": [] if bus is not None or not split
                     else ["D-Bus недоступен: деление экрана не собрано, панели открыты отдельными вкладками"]}
             found = bus.wait_for_window(child.pid) if bus else None
             if found:
                 service, window = found
-                info["service"] = service
+                info["service"], info["window_path"] = service, window
                 deadline = time.monotonic() + 15
                 sessions: list[str] = []
                 while time.monotonic() < deadline:
@@ -312,7 +312,10 @@ def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen
                     info.update(WindowBuilder(bus, service, window, proc, child.pid).build(w, lines))
                 except (AssemblyError, DBusError, LayoutError) as exc:
                     LOG.warning("окно %s: панели не сопоставлены, деление не собрано: %s", wi + 1, exc)
-                    info["problems"].append(str(exc))
+                    info["problems"].append(
+                        f"панели нового окна не сопоставлены ({exc}); "
+                        + ("деление экрана не собрано, все панели открыты отдельными вкладками; " if split else "")
+                        + "заголовки и текущая вкладка не выставлены")
                     info["layout_ok"] = not split
                     if use_slots:
                         kill_slots(proc, child.pid)
@@ -326,8 +329,13 @@ def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen
                         LOG.warning("не удалось выбрать текущую панель: %s", exc)
             elif bus:
                 LOG.warning("окно %s: Konsole (процесс %s) не ответил по D-Bus", wi + 1, child.pid)
+                info["problems"].append("Konsole нового окна не ответил по D-Bus: "
+                                        + ("деление экрана не собрано, " if split else "")
+                                        + "заголовки и текущая вкладка не выставлены")
+                if use_slots:
+                    kill_slots(proc, child.pid)  # работает через /proc, D-Bus не нужен
             n_tabs = len(w.get("layout") or w["tabs"])
-            print(f"  окно {wi + 1}: вкладок {n_tabs}, панелей {len(w['tabs'])}", file=out)
+            print(f"  окно {wi + 1}: по плану вкладок {n_tabs}, панелей {len(w['tabs'])}", file=out)
             launched.append(info)
     finally:
         log_fh.close()
@@ -389,7 +397,7 @@ def settle_check(paths: Paths, plan: dict, launched: list[dict], bus, proc: Proc
         info = by_window.get(wi)
         found = {}
         for sw in snap["windows"]:
-            if info and sw["service"] == info["service"]:
+            if info and sw["service"] == info["service"] and sw.get("window") == info.get("window_path"):
                 for t in sw["tabs"]:
                     if not t.get("extra"):
                         found.setdefault(t.get("konsole_session"), t)

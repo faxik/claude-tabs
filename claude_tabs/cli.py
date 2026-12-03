@@ -283,7 +283,7 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
             except DBusError as exc:
                 LOG.warning("не удалось узнать, какие окна Konsole открыты (%s): оболочки будут открыты все", exc)
         plan = build_plan(entry, live, delay=delay, all_windows=all_windows, current_boot=boot,
-                          alive_windows=alive, skip_shells=entry.id in store.attempted(),
+                          alive_windows=alive, skip_shells=store.attempted_in_boot(entry.id, boot),
                           extra=choice.extra if pinned else None)
         n = len(plan_claude_tabs(plan))
         what = f"закреплённый вами {fmt_time(choice.pinned_at)} снимок" if pinned else "снимок"
@@ -313,7 +313,8 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
             bus = None
         print()
         launched = launch(paths, plan, bus, proc=proc)
-        store.mark_attempted(entry.id)
+        if bus is None or any(info.get("service") for info in launched):
+            store.mark_attempted(entry.id, boot)
         result = verify(paths, plan, proc, interactive=sys.stdout.isatty())
         failed = [t for t in plan_claude_tabs(plan) if not result.get(t["session_id"])]
         unsettled = settle_check(paths, plan, launched, bus, proc)
@@ -324,20 +325,24 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
         print(f"\nЗапущено {ok} из {n}.")
         for info in launched:
             for problem in info.get("problems", []):
-                print(f"  окно {info['window'] + 1}: деление экрана собрано не полностью ({problem}); "
-                      f"несобранные панели открыты отдельными вкладками.")
+                print(f"  окно {info['window'] + 1}: {problem}.")
         if not failed and unsettled is not None:
             done = [entry.id] + ([choice.base.id] if pinned and choice.base else [])
             store.mark_resolved(done, "restored")
             pin = store.pinned()
-            if pin and pin.entry.id == entry.id:
+            if pinned:
+                store.unpin(f"снимок {entry.id} восстановлен целиком", only_at=choice.pinned_at)
+            elif pin and pin.entry.id == entry.id:
                 store.unpin(f"снимок {entry.id} восстановлен целиком")
         elif unsettled is None:
             print("Итоговую проверку (сидит ли каждая сессия в своей панели нового окна) выполнить не удалось.\n"
                   f"Снимок остаётся предложенным; открыть то, что ещё не работает: claude-tabs restore {entry.id}")
         else:
+            # Закрепление при частичном сбое остаётся и по-прежнему включает
+            # сессии, открытые после него, поэтому повтор — без номера.
+            retry = "claude-tabs restore" if pinned else f"claude-tabs restore {entry.id}"
             print("Снимок остаётся предложенным. Когда причина устранена, откройте недостающее командой\n"
-                  f"  claude-tabs restore {entry.id}\n"
+                  f"  {retry}\n"
                   "(откроется только то, что ещё не работает; оболочки второй раз не открываются).")
         for t in failed:
             print(f"  не запустилась «{t.get('title') or t.get('name') or t['session_id']}»; посмотрите её вкладку или вручную:\n"
@@ -392,7 +397,7 @@ def cmd_prompt(args, paths: Paths) -> int:
         if action == "dismiss":
             store.mark_resolved([choice.entry.id] + ([choice.base.id] if choice.base else []), "dismissed")
             if choice.source == "pinned":
-                store.unpin("отклонено в уведомлении")
+                store.unpin("отклонено в уведомлении", only_at=choice.pinned_at)
             LOG.info("снимок %s отклонён", choice.entry.id)
         return 0
     finally:
@@ -406,11 +411,11 @@ def cmd_dismiss(args, paths: Paths) -> int:
     if entry is None:
         print("Отклонять нечего.")
         return 0
-    store.mark_resolved([entry.id], "dismissed")
+    store.mark_resolved([entry.id] + ([_c.base.id] if _c and _c.source == "pinned" and _c.base else []), "dismissed")
     pin = store.pinned()
     if pin and pin.entry.id == entry.id:
-        store.unpin("отклонено командой dismiss")
-        print("Закрепление снято.")
+        if store.unpin("отклонено командой dismiss", only_at=_c.pinned_at if _c and _c.source == "pinned" else None):
+            print("Закрепление снято.")
     print(f"Снимок {entry.id} больше не будет предлагаться по умолчанию (восстановить его можно явно: claude-tabs restore {entry.id}).")
     return 0
 

@@ -278,12 +278,17 @@ def read_window(bus: KonsoleBus, service: str, window: str) -> dict:
         LOG.debug("окно %s менялось во время опроса (попытка %s): %s → %s", window, attempt + 1, before, after)
     else:
         raise DBusError(f"окно {window} службы {service} менялось во время опроса")
-    layout, exact = None, True
+    layout, exact, paired = None, True, None
     if before is not None:
         try:
             paired, exact = pair_window([parse_hierarchy(x) for x in before], sessions)
         except LayoutError as exc:
-            raise DBusError(f"окно {window}: дерево деления не сошлось со списком сессий: {exc}") from exc
+            # Устойчивое расхождение (а не смена окна во время опроса — её ловит
+            # двойное чтение выше). Сессии важнее деления: окно пишется как в
+            # снимках версии 1, каждая панель — отдельной вкладкой.
+            LOG.warning("окно %s: дерево деления не сошлось со списком сессий (%s); "
+                        "деление этого окна в снимок не записано", window, exc)
+    if paired is not None:
         if not exact:
             LOG.warning("окно %s: сопоставление панелей и сессий не сошлось по вкладкам; "
                         "состав вкладок верный, расположение панелей внутри вкладки может быть неточным", window)

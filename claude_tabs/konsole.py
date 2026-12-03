@@ -118,7 +118,10 @@ class KonsoleBus:
         m = re.search(r"{([^}]*)}", out)
         if not m:
             raise DBusError(f"непонятные пропорции разделителя {splitter}: {out!r}")
-        return [float(x) for x in m.group(1).split(",") if x.strip()]
+        try:
+            return [float(x) for x in m.group(1).split(",") if x.strip()]
+        except ValueError as exc:
+            raise DBusError(f"непонятные пропорции разделителя {splitter}: {out!r}") from exc
 
     def create_split(self, service: str, window: str, view: int, horizontal: bool) -> bool:
         return self._window(service, window, "createSplit", str(view), "true" if horizontal else "false") == "true"

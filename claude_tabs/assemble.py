@@ -25,7 +25,7 @@ from .common import LOG
 from .konsole import DBusError
 from .layout import LayoutError, find_parent, leaves, parse_hierarchy, shape, unwrap, zip_trees
 
-SLOT_MARK = "claude-tabs-slot"
+SLOT_NAME = "claude-tabs-slot"
 
 
 class AssemblyError(RuntimeError):
@@ -33,7 +33,7 @@ class AssemblyError(RuntimeError):
 
 
 def slot_helper_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "bin" / SLOT_MARK
+    return Path(__file__).resolve().parent.parent / "bin" / SLOT_NAME
 
 
 def _wait(pred, timeout: float, step: float = 0.05):
@@ -45,16 +45,28 @@ def _wait(pred, timeout: float, step: float = 0.05):
         time.sleep(step)
 
 
-def kill_slots(proc, konsole_pid: int, only: set[int] | None = None, kill=os.kill) -> int:
+def is_slot(argv: list[str], slot: str) -> bool:
+    """Процесс — именно заготовка: Konsole запускает скрипт заготовки, ядро по
+    первой строке скрипта превращает это в «/bin/sh <путь заготовки>». Сравнение
+    точное, а не поиск подстроки: путь к репозиторию в аргументах настоящих
+    панелей может содержать то же слово."""
+    if argv == [slot]:
+        return True
+    return len(argv) == 2 and argv[1] == slot and os.path.basename(argv[0]) in ("sh", "dash")
+
+
+def kill_slots(proc, konsole_pid: int, only: set[int] | None = None, kill=os.kill,
+               slot: str | None = None) -> int:
     """Завершить процессы заготовок этого окна. Убивается только процесс,
-    который запущен самим Konsole этого окна и в командной строке которого
-    есть claude-tabs-slot (и, если задан список, только из него)."""
+    который запущен самим Konsole этого окна и является заготовкой (и, если
+    задан список, только из него)."""
+    slot = slot or str(slot_helper_path())
     n = 0
     ppid = proc.ppid_map()
     for pid, parent in ppid.items():
         if parent != konsole_pid or (only is not None and pid not in only):
             continue
-        if any(SLOT_MARK in a for a in proc.cmdline(pid)):
+        if is_slot(proc.cmdline(pid), slot):
             try:
                 kill(pid, signal.SIGTERM)
                 n += 1
@@ -65,9 +77,10 @@ def kill_slots(proc, konsole_pid: int, only: set[int] | None = None, kill=os.kil
 
 class WindowBuilder:
     def __init__(self, bus, service: str, window: str, proc, konsole_pid: int, timeout: float = 5.0,
-                 kill=os.kill):
+                 kill=os.kill, slot: str | None = None):
         self.bus, self.service, self.window = bus, service, window
         self.proc, self.konsole_pid, self.timeout, self.kill = proc, konsole_pid, timeout, kill
+        self.slot = slot or str(slot_helper_path())
 
     def tabs(self) -> list[dict]:
         return [parse_hierarchy(x) for x in self.bus.view_hierarchy(self.service, self.window)]
@@ -91,6 +104,7 @@ class WindowBuilder:
                                 f"вкладок и {len(sessions)} сессий")
         view_of = {line: leaves(t)[0] for line, t in zip(lines, tabs)}
         sess_of = dict(zip(lines, sessions))
+        self.verify_lines(lines, sess_of)
         pane_views = {x: view_of[(k, x)] for k, x in lines if k == "pane"}
         pane_sessions = {x: sess_of[(k, x)] for k, x in lines if k == "pane"}
         problems = []
@@ -101,12 +115,29 @@ class WindowBuilder:
                 self.assemble_tab(tree, view_of[("slot", ti)], sess_of[("slot", ti)], pane_views)
             except (AssemblyError, DBusError, LayoutError) as exc:
                 LOG.warning("окно %s, вкладка %s: деление не собрано: %s", self.window, ti + 1, exc)
-                problems.append(f"вкладка {ti + 1}: {exc}")
+                problems.append(f"вкладка {ti + 1}: деление собрано не полностью ({exc}); "
+                                f"несобранные панели этой вкладки открыты отдельными вкладками")
+        # Части заготовок, чья сессия так и не появилась, ловятся здесь — когда
+        # все вкладки уже собраны и ни одна заготовка больше не нужна.
+        kill_slots(self.proc, self.konsole_pid, kill=self.kill, slot=self.slot)
         layout_ok = not problems and self.check(plan_window.get("layout", []), pane_views)
         if not problems and not layout_ok:
             problems.append("итоговое расположение вкладок не совпало с планом")
         return {"pane_sessions": pane_sessions, "pane_views": pane_views, "layout_ok": layout_ok,
                 "problems": problems}
+
+    def verify_lines(self, lines: list[tuple[str, int]], sess_of: dict) -> None:
+        """До первого изменения окна убедиться, что вкладки — те, за кого их
+        принимает сопоставление по порядку: на месте заготовки работает
+        заготовка, на месте панели — не заготовка. Иначе (кто-то успел
+        перетащить вкладку) Konsole поделил бы настоящую панель и запустил
+        вторую копию её помощника."""
+        for line in lines:
+            pid = self.bus.session_pid(self.service, sess_of[line])
+            slot = bool(pid) and is_slot(self.proc.cmdline(pid), self.slot)
+            if (line[0] == "slot") != slot:
+                raise AssemblyError(f"вкладка {sess_of[line]} не та, что ожидалась по порядку "
+                                    f"({'не заготовка' if line[0] == 'slot' else 'заготовка'})")
 
     def assemble_tab(self, tree: dict, slot_view: int, slot_session: str, pane_views: dict) -> None:
         slot_sessions = {slot_view: slot_session}
@@ -165,9 +196,8 @@ class WindowBuilder:
                 pid = 0
             if pid:
                 pids.add(pid)
-        killed = kill_slots(self.proc, self.konsole_pid, only=pids, kill=self.kill) if pids else 0
-        if killed < len(slot_sessions):
-            killed += kill_slots(self.proc, self.konsole_pid, kill=self.kill)  # запасной путь: все заготовки окна
+        if pids:
+            kill_slots(self.proc, self.konsole_pid, only=pids, kill=self.kill, slot=self.slot)
         try:
             gone = _wait(lambda: not (set(slot_sessions) & self.views()), self.timeout)
         except DBusError:

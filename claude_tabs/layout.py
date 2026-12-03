@@ -101,9 +101,10 @@ def pair_window(trees: list[dict], sessions: list[str]) -> tuple[list, bool]:
     больше номеров всех живых, поэтому в окне k-й по возрастанию вид принадлежит
     k-й по возрастанию сессии. Проверка: для каждой вкладки набор сессий по
     сопоставлению должен совпасть с её отрезком sessionList (Konsole перечисляет
-    сессии вкладка за вкладкой). Если не совпал, панели внутри вкладки ставятся
-    в порядке sessionList, а второй результат — False (состав вкладок при этом
-    верный, неточным может быть только расположение внутри вкладки).
+    сессии вкладка за вкладкой). Если для какой-то вкладки не совпал, панели
+    именно этой вкладки ставятся в порядке sessionList, а второй результат —
+    False (состав вкладок при этом верный, неточным может быть только
+    расположение внутри такой вкладки; остальные сопоставлены точно).
 
     Возвращает деревья вкладок с листьями — номерами сессий (строки)."""
     counts = [len(leaves(t)) for t in trees]
@@ -121,12 +122,12 @@ def pair_window(trees: list[dict], sessions: list[str]) -> tuple[list, bool]:
     for n in counts:
         segments.append(sessions[pos:pos + n])
         pos += n
-    exact = all({by_view[v] for v in leaves(t)} == set(seg) for t, seg in zip(trees, segments))
-    out = []
+    out, exact = [], True
     for t, seg in zip(trees, segments):
-        if exact:
+        if {by_view[v] for v in leaves(t)} == set(seg):
             mapped = map_leaves(t, lambda v: by_view[v])
         else:
+            exact = False
             it = iter(seg)
             mapped = map_leaves(t, lambda v: next(it))
         out.append(mapped)

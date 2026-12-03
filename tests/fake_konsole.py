@@ -21,6 +21,8 @@ class FakeKonsole:
         self.current = None
         self.fail_move = False
         self.calls: list = []
+        self.other: dict[int, tuple[int, list[str]]] = {}   # посторонние процессы: номер → (родитель, argv)
+        self.killed: list[int] = []
 
     # --- построение окна ---------------------------------------------------
     def _new_view(self, cmd) -> int:
@@ -159,12 +161,15 @@ class FakeKonsole:
 
     # --- процессы ----------------------------------------------------------
     def ppid_map(self):
-        return {p: self.konsole_pid for p in self.cmd_of}
+        return {**{p: self.konsole_pid for p in self.cmd_of}, **{p: pp for p, (pp, _) in self.other.items()}}
 
     def cmdline(self, pid):
-        return self.cmd_of.get(pid, [])
+        return self.cmd_of.get(pid) or self.other.get(pid, (0, []))[1]
 
     def kill(self, pid, sig):
+        self.killed.append(pid)
+        if pid in self.other:
+            return
         s = next(s for s, p in self.pid_of.items() if p == pid)
         v = next(v for v, ss in self.session_of.items() if ss == s)
         del self.cmd_of[pid], self.pid_of[s], self.session_of[v]

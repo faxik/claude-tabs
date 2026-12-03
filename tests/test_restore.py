@@ -80,10 +80,10 @@ class SettleCheckTest(unittest.TestCase):
         finally:
             s.observe = orig
 
-    launched = [{"window": 0, "service": "new", "pane_sessions": {0: "1", 1: "2", 2: "3"}}]
+    launched = [{"window": 0, "service": "new", "window_path": "/Windows/1", "pane_sessions": {0: "1", 1: "2", 2: "3"}}]
 
     def test_each_session_in_its_own_pane(self):
-        snap = {"windows": [{"service": "new", "tabs": [
+        snap = {"windows": [{"service": "new", "window": "/Windows/1", "tabs": [
             {"kind": "claude", "session_id": "A", "konsole_session": "1"},
             {"kind": "claude", "session_id": "B", "konsole_session": "2"},
             {"kind": "shell", "konsole_session": "3"}]}]}
@@ -91,10 +91,18 @@ class SettleCheckTest(unittest.TestCase):
 
     def test_session_in_wrong_pane_or_other_window_is_reported(self):
         snap = {"windows": [
-            {"service": "new", "tabs": [{"kind": "claude", "session_id": "B", "konsole_session": "1"},
+            {"service": "new", "window": "/Windows/1", "tabs": [{"kind": "claude", "session_id": "B", "konsole_session": "1"},
                                         {"kind": "shell", "konsole_session": "2"},
                                         {"kind": "shell", "konsole_session": "3"}]},
             {"service": "old", "tabs": [{"kind": "claude", "session_id": "A", "konsole_session": "1"}]}]}
+        self.assertEqual([t["session_id"] for t in self.check(snap, self.launched)], ["A", "B"])
+
+    def test_same_konsole_other_window_is_not_its_pane(self):
+        snap = {"windows": [
+            {"service": "new", "window": "/Windows/1", "tabs": [{"kind": "shell", "konsole_session": "9"}]},
+            {"service": "new", "window": "/Windows/2", "tabs": [
+                {"kind": "claude", "session_id": "A", "konsole_session": "1"},
+                {"kind": "claude", "session_id": "B", "konsole_session": "2"}]}]}
         self.assertEqual([t["session_id"] for t in self.check(snap, self.launched)], ["A", "B"])
 
     def test_unknown_mapping_is_not_success(self):

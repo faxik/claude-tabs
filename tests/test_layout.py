@@ -54,6 +54,17 @@ class PairTest(unittest.TestCase):
             pair_window([parse_hierarchy("(0)[1|2]")], ["1"])
 
 
+class PairPerTabTest(unittest.TestCase):
+    def test_one_inexact_tab_does_not_spoil_the_others(self):
+        # Вкладка 1 сопоставлена точно (виды 12, 11 → сессии 2, 1), вкладки 2 и 3
+        # по рангу получили бы 3 и 4, а sessionList говорит 4 и 3.
+        trees = [parse_hierarchy("(0)[12|11]"), parse_hierarchy("(1)[13]"), parse_hierarchy("(2)[14]")]
+        paired, exact = pair_window(trees, ["1", "2", "4", "3"])
+        self.assertFalse(exact)
+        self.assertEqual(leaves(paired[0]), ["2", "1"])
+        self.assertEqual([leaves(t) for t in paired[1:]], [["4"], ["3"]])
+
+
 class PercentTest(unittest.TestCase):
     def test_sum_is_exactly_100(self):
         self.assertEqual(normalize_percents([20.0156, 29.9844, 50]), [20, 30, 50])
@@ -106,7 +117,7 @@ class BuildTest(unittest.TestCase):
         for kind, i in lines:
             k.open_tab(SLOT if kind == "slot" else ["helper", "plan", f"w0t{i}"])
         sessions_before = dict(zip(lines, k.session_list("s", "w")))
-        res = WindowBuilder(k, "s", "w", k, k.konsole_pid, timeout=0.05, kill=k.kill).build(plan_w, lines)
+        res = WindowBuilder(k, "s", "w", k, k.konsole_pid, timeout=0.05, kill=k.kill, slot=SLOT[1]).build(plan_w, lines)
         return k, res, sessions_before, lines
 
     def assert_matches(self, k, layout, res, sessions_before):
@@ -150,6 +161,34 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(sorted(res["pane_sessions"].values()), sorted(k.session_list("s", "w")))
         self.assertEqual(len(k.tabs), 3)
 
+    def test_only_slot_children_of_this_konsole_are_killed(self):
+        from claude_tabs.assemble import kill_slots
+        k = FakeKonsole()
+        k.other = {
+            900: (k.konsole_pid, ["/bin/zsh", "-i"]),                                       # панель этого окна
+            901: (k.konsole_pid, ["/bin/sh", "/home/u/claude-tabs-slots/bin/claude-tabs-tab", "p", "w0t1"]),
+            902: (k.konsole_pid, ["vim", SLOT[1]]),                                          # файл заготовки открыт в vim
+            903: (1234, list(SLOT)),                                                         # заготовка чужого окна
+            904: (k.konsole_pid, list(SLOT)),                                                # заготовка этого окна
+        }
+        self.assertEqual(kill_slots(k, k.konsole_pid, kill=k.kill, slot=SLOT[1]), 1)
+        self.assertEqual(k.killed, [904])
+        k.killed.clear()
+        kill_slots(k, k.konsole_pid, only={900, 902, 903}, kill=k.kill, slot=SLOT[1])
+        self.assertEqual(k.killed, [])
+
+    def test_reordered_tabs_refused_before_any_change(self):
+        plan_w = {"tabs": [{"kind": "shell"}] * 2, "layout": [H(0, 1)]}
+        lines = window_lines(plan_w, use_slots=True)        # заготовка, панель 0, панель 1
+        k = FakeKonsole()
+        k.open_tab(["helper", "plan", "w0t0"])              # кто-то успел переставить вкладки
+        k.open_tab(SLOT)
+        k.open_tab(["helper", "plan", "w0t1"])
+        from claude_tabs.assemble import AssemblyError
+        with self.assertRaises(AssemblyError):
+            WindowBuilder(k, "s", "w", k, k.konsole_pid, timeout=0.05, kill=k.kill, slot=SLOT[1]).build(plan_w, lines)
+        self.assertEqual([c for c in k.calls if c[0] in ("createSplit", "moveView")], [])
+
     def test_unexpected_window_refused_before_any_change(self):
         plan_w = {"tabs": [{"kind": "shell"}] * 2, "layout": [H(0, 1)]}
         lines = window_lines(plan_w, use_slots=True)
@@ -158,7 +197,7 @@ class BuildTest(unittest.TestCase):
         k.open_tab(["helper"])  # одной вкладки не хватает
         from claude_tabs.assemble import AssemblyError
         with self.assertRaises(AssemblyError):
-            WindowBuilder(k, "s", "w", k, k.konsole_pid, timeout=0.05, kill=k.kill).build(plan_w, lines)
+            WindowBuilder(k, "s", "w", k, k.konsole_pid, timeout=0.05, kill=k.kill, slot=SLOT[1]).build(plan_w, lines)
         self.assertEqual(k.calls, [])
 
 

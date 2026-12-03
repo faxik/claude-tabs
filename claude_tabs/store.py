@@ -275,7 +275,15 @@ class Store:
         atomic_write_json(self.paths.pinned_file, {"entry": entry.to_dict(), "at": now, "boot_id": boot_id})
         return Pin(entry, now, boot_id)
 
-    def unpin(self, why: str) -> bool:
+    def unpin(self, why: str, only_at: float | None = None) -> bool:
+        """Снять закрепление. only_at — снять, только если это то самое
+        закрепление (по времени): уведомление могло висеть, пока человек
+        закрепил новое состояние, и отказ от старого не должен стирать новое."""
+        if only_at is not None:
+            pin = self.pinned()
+            if pin is None or abs(pin.at - only_at) > 1e-6:
+                LOG.info("закрепление не снято: оно уже заменено новым (%s)", why)
+                return False
         try:
             self.paths.pinned_file.unlink()
         except FileNotFoundError:
@@ -283,15 +291,23 @@ class Store:
         LOG.info("закрепление снято: %s", why)
         return True
 
-    def attempted(self) -> dict[str, float]:
+    def attempted(self) -> dict[str, dict]:
+        """Какие снимки уже восстанавливали: номер → {"at": время, "boot": загрузка}."""
         try:
-            return {str(k): float(v) for k, v in json.loads(self.paths.attempts_file.read_text()).items()}
+            data = json.loads(self.paths.attempts_file.read_text())
+            return {str(k): v for k, v in data.items() if isinstance(v, dict)}
         except (OSError, ValueError, AttributeError, TypeError):
             return {}
 
-    def mark_attempted(self, entry_id: str) -> None:
+    def attempted_in_boot(self, entry_id: str, boot_id: str) -> bool:
+        """Восстанавливали ли этот снимок в текущей загрузке. Оболочки, открытые
+        в прошлой загрузке, погибли вместе с ней, поэтому метка из другой
+        загрузки оболочки не отменяет."""
+        return self.attempted().get(entry_id, {}).get("boot") == boot_id
+
+    def mark_attempted(self, entry_id: str, boot_id: str) -> None:
         data = self.attempted()
-        data[entry_id] = time.time()
+        data[entry_id] = {"at": time.time(), "boot": boot_id}
         atomic_write_json(self.paths.attempts_file, data)
 
     def prune(self, now: float | None = None, keep_days: int = 14, keep_min: int = 30, keep_boots: int = 5) -> int:

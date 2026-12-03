@@ -59,6 +59,31 @@ class DoRestoreResolutionTest(unittest.TestCase):
         self.assertEqual(kinds[0], ["claude", "shell", "claude"])
         self.assertNotIn("shell", kinds[1])
 
+    def test_shells_reopen_after_another_reboot(self):
+        e, _ = self.store.record(snap([["x", "s", "y"]], "A", 20))
+        boot = {"value": "B"}
+        orig = cli.ProcFS
+        cli.ProcFS = lambda: type("P", (orig,), {"boot_id": lambda self: boot["value"]})()
+        try:
+            self.run_restore({"x": True, "y": False}, [], entry=e)
+            boot["value"] = "C"                                # оболочки загрузки B погибли с ней
+            self.run_restore({"y": True}, [], entry=e)
+        finally:
+            cli.ProcFS = orig
+        self.assertIn("shell", [t["kind"] for t in self.plans[1]["windows"][0]["tabs"]])
+
+    def test_explicit_restore_of_pinned_snapshot_unpins_on_full_success(self):
+        self.store.pin(self.entry, "A")
+        self.run_restore({"x": True, "y": True}, [])            # claude-tabs restore <номер> без выбора
+        self.assertIsNone(self.store.pinned())
+
+    def test_dismissing_old_notification_keeps_newer_pin(self):
+        old = self.store.pin(self.entry, "A", now=100)
+        newer = self.store.pin(self.entry, "A", now=200)
+        self.assertFalse(self.store.unpin("тест", only_at=old.at))
+        self.assertIsNotNone(self.store.pinned())
+        self.assertTrue(self.store.unpin("тест", only_at=newer.at))
+
     def test_pinned_restore_unpins_and_resolves_base_only_on_full_success(self):
         from claude_tabs.store import choose
         base, _ = self.store.record(snap([["x", "y", "w"]], "A", 30))
@@ -68,6 +93,8 @@ class DoRestoreResolutionTest(unittest.TestCase):
         self.assertEqual([t["session_id"] for t in c.extra], ["w"])
         self.run_restore({"x": True, "y": True, "w": False}, [], entry=c.entry, choice=c)
         self.assertIsNotNone(self.store.pinned())
+        self.assertNotIn(base.id, self.store.resolved())
+        self.assertIn("claude-tabs restore\n", self.out)         # повтор без номера: закрепление включает и w
         self.assertEqual([t["session_id"] for t in self.plans[0]["windows"][-1]["tabs"]], ["x", "y", "w"])
         self.run_restore({"x": True, "y": True, "w": True}, [], entry=c.entry, choice=c)
         self.assertIsNone(self.store.pinned())

@@ -142,6 +142,15 @@ class ReadWindowTest(unittest.TestCase):
             read_window(bad, "k", "/Windows/1")
 
 
+class ReadWindowFallbackTest(ReadWindowTest):
+    def test_persistent_mismatch_keeps_sessions_drops_layout(self):
+        from claude_tabs.snapshot import read_window
+        bus = self.Bus([["(0)[1]"]], ["1", "2"])      # дерево знает одну панель, Konsole — две сессии
+        w = read_window(bus, "k", "/Windows/1")
+        self.assertIsNone(w["layout"])
+        self.assertEqual([t["konsole_session"] for t in w["tabs"]], ["1", "2"])
+
+
 class CompositionTest(unittest.TestCase):
     def test_moving_a_pane_between_tabs_is_a_new_composition(self):
         from claude_tabs.snapshot import window_tabs

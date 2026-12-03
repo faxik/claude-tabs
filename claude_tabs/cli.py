@@ -294,7 +294,10 @@ def cmd_prompt(args, paths: Paths) -> int:
         time.sleep(args.wait)
     lock = FileLock(paths.prompt_lock)
     if not lock.acquire():
-        LOG.debug("уведомление уже показано другим процессом")
+        LOG.info("уведомление уже показано другим процессом")
+        from .prompt import notify_result
+        notify_result("Предложение восстановить вкладки уже показано — оно в списке уведомлений. "
+                      "Или в терминале: claude-tabs restore")
         return 0
     try:
         proc = ProcFS()

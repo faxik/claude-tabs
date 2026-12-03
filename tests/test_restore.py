@@ -111,9 +111,17 @@ class RunTabTest(unittest.TestCase):
         self.assertEqual(self.run_tab("w0t0"), 0)
         self.assertEqual(self.calls, [("claude", ["claude", "--resume", "S1", "--model", "opus"], str(self.workdir))])
 
-    def test_second_tab_for_same_session_is_refused_while_first_holds_it(self):
-        self.assertEqual(self.run_tab("w0t0"), 0)   # первая вкладка «запустила» Claude и держит блокировку
-        self.assertEqual(self.run_tab("w0t0"), 4)   # вторая с той же сессией — отказ
+    def test_second_tab_refused_while_first_launcher_alive(self):
+        from claude_tabs.restore import claim_session
+        self.fs.process(950, 1, ["claude"], start=77)
+        self.assertIsNone(claim_session(self.paths, "S1", self.proc, my_pid=950))  # первая вкладка
+        self.assertEqual(self.run_tab("w0t0"), 4)                                    # вторая — отказ
+        self.assertEqual(self.calls, [])
+
+    def test_stale_marker_of_dead_process_does_not_block(self):
+        from claude_tabs.restore import claim_session
+        self.assertIsNone(claim_session(self.paths, "S1", self.proc, my_pid=951))  # процесса 951 нет
+        self.assertEqual(self.run_tab("w0t0"), 0)
         self.assertEqual(len(self.calls), 1)
 
     def test_shell_tab_does_nothing(self):

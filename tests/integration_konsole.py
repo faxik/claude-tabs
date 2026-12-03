@@ -83,17 +83,14 @@ def main() -> int:
             got = logs.get(sid)
             check(got is not None and got["cwd"] == str(d) and got["args"] == args,
                   f"{sid}: запущен с {args} в «{d.name}» (получено: {got})")
-        import fcntl
-        lock_fd = os.open(tmp / "state" / "session-locks" / "it-s1.lock", os.O_RDWR)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            held = False
-        except BlockingIOError:
-            held = True
-        finally:
-            os.close(lock_fd)
-        check(held, "блокировку сессии it-s1 держит запущенный процесс (вторую копию не запустить)")
         tabs = [bus.session_info(svc, s) for s in sessions]
+        marker = json.loads((tmp / "state" / "session-locks" / "it-s1.json").read_text())
+        check(marker["pid"] == tabs[0]["fg_pid"],
+              f"отметка запуска it-s1 указывает на сам запущенный процесс ({marker['pid']} = {tabs[0]['fg_pid']})")
+        cgroup = Path(f"/proc/{kpid}/cgroup").read_text().strip()
+        mine = Path("/proc/self/cgroup").read_text().strip()
+        check(cgroup != mine and cgroup.endswith(".scope"),
+              f"окно Konsole не в группе процессов того, кто его открыл ({cgroup[-60:]})")
         shell_tab = tabs[1]
         check(shell_tab["fg_pid"] == shell_tab["shell_pid"] and "zsh" in " ".join(proc.cmdline(shell_tab["shell_pid"]))
               and proc.cwd(shell_tab["shell_pid"]) == str(dir_b),
@@ -137,12 +134,46 @@ def main() -> int:
             return 1
         os.kill(kpid, signal.SIGTERM)
         time.sleep(1)
+    prompt_phase(env, ct, bus)
     if FAILS:
         print(f"\nПРОВАЛЕНО проверок: {len(FAILS)}. Временная папка оставлена для разбора: {tmp}")
         return 1
     shutil.rmtree(tmp, ignore_errors=True)
     print("\nВсе проверки прошли.")
     return 0
+
+
+def prompt_phase(base_env, ct, bus):
+    print("5. Путь «уведомление после входа → кнопка «Восстановить»» без терминала")
+    tmp2 = Path(tempfile.mkdtemp(prefix="claude-tabs-it-"))
+    env = dict(base_env)
+    env.update(CLAUDE_CONFIG_DIR=str(tmp2 / "claude"), CLAUDE_TABS_STATE_DIR=str(tmp2 / "state"),
+               CLAUDE_TABS_TEST_LOG=str(tmp2 / "log"),
+               PATH=str(REPO / "tests" / "stub-notify") + os.pathsep + base_env["PATH"])
+    (tmp2 / "log").mkdir()
+    work = tmp2 / "w"
+    work.mkdir()
+    paths = Paths(tmp2 / "claude", tmp2 / "state", tmp2 / "config")
+    tab = lambda sid: {"kind": "claude", "session_id": sid, "cwd": str(work), "flags": [], "name": sid,
+                       "status": "idle", "title": sid, "profile": "", "extra": False}
+    entry, _ = Store(paths).record({"version": 1, "taken_at": time.time() - 600, "boot_id": "it-previous-boot",
+                                    "outside": [], "windows": [{"service": "x", "window": "/Windows/1",
+                                                                 "current_index": 0,
+                                                                 "tabs": [tab("it-p1"), tab("it-p2")]}]})
+    before = set(bus.services())
+    r = subprocess.run([ct, "prompt", "--delay", "0.2"], env=env, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=180)
+    check(r.returncode == 0, f"prompt завершился успешно (код {r.returncode}) {r.stderr.strip()[-300:]}")
+    new = sorted(set(bus.services()) - before)
+    check(len(new) == 1, f"после «нажатия» открылось окно ({new})")
+    started = sorted(p.stem for p in (tmp2 / "log").glob("*.json"))
+    check(started == ["it-p1", "it-p2"], f"обе сессии возобновлены: {started}")
+    check(entry.id in Store(paths).resolved(), "снимок помечен восстановленным")
+    for svc in new:
+        os.kill(int(svc.rsplit("-", 1)[1]), signal.SIGTERM)
+    time.sleep(1)
+    if not FAILS:
+        shutil.rmtree(tmp2, ignore_errors=True)
 
 
 if __name__ == "__main__":

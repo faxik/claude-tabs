@@ -87,6 +87,20 @@ class ChooseTest(unittest.TestCase):
         b.last_seen = 300
         self.assertIs(choose([b], set(), "B", resolved).entry, b)
 
+    def test_boot_without_claude_is_transparent(self):
+        # Две аварии подряд: между ними короткая загрузка, где Claude не открывали.
+        a = entry([["x", "y"]], "A", 10)
+        b_empty = entry([], "B", 100, 130)
+        self.assertIs(choose([a, b_empty], set(), "C", {}).entry, a)
+        b_shells = entry([["s", "s"]], "B", 100, 130)   # KDE открыл пустую Konsole
+        self.assertIs(choose([a, b_shells], set(), "C", {}).entry, a)
+
+    def test_boot_with_claude_stops_the_search(self):
+        a = entry([["x", "y"]], "A", 10)
+        b1 = entry([["z"]], "B", 100, 200)
+        b2 = entry([], "B", 210, 210 + 1200)            # всё закрыли сознательно
+        self.assertIsNone(choose([a, b1, b2], set(), "C", {}).entry)
+
     def test_older_boot_is_hint_not_default(self):
         a = entry([["x", "y"]], "A", 10)
         b = entry([["z"]], "B", 100)

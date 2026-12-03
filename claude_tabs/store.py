@@ -133,11 +133,21 @@ def choose(entries: list[Entry], live_ids: set[str], current_boot: str,
     source = None
     alternatives: list[tuple[Entry, int, str]] = []
 
-    if previous:
-        e = last_real(groups[previous[-1]])
+    # Загрузка, где Claude не открывали ни разу (короткая загрузка между двумя
+    # авариями, вход без Konsole), прозрачна: смотрим сквозь неё глубже.
+    # Останавливает поиск первая загрузка, где Claude был.
+    stop = len(previous)
+    for i in range(len(previous) - 1, -1, -1):
+        boot_entries = groups[previous[i]]
+        if not any(e.claude_tabs() for e in boot_entries):
+            continue
+        stop = i
+        e = last_real(boot_entries)
         if e and not is_resolved(e, resolved) and restorable(e, live_ids):
             default, source = e, "previous-boot"
-        for b in reversed(previous[:-1][-3:]):
+        break
+    if previous:
+        for b in reversed(previous[:stop][-3:]):
             older = last_real(groups[b])
             if older and not is_resolved(older, resolved) and now - older.last_seen < 7 * 86400:
                 n = len(restorable(older, live_ids))

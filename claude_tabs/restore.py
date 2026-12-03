@@ -1,7 +1,6 @@
 """Восстановление: план, запуск окон Konsole и помощник внутри вкладки."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -125,8 +124,12 @@ def save_plan(paths: Paths, plan: dict) -> Path:
     return path
 
 
-def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen) -> list[dict]:
+def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen,
+           use_scope: bool | None = None) -> list[dict]:
     """Открыть окна Konsole по плану. Возвращает сведения о запущенных окнах."""
+    import shutil
+    if use_scope is None:
+        use_scope = shutil.which("systemd-run") is not None
     helper = tab_helper_path()
     save_plan(paths, plan)
     launched = []
@@ -138,6 +141,12 @@ def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen
             if content is not None:
                 atomic_write_text(tabs_file, content)
                 LOG.debug("файл вкладок %s:\n%s", tabs_file, content)
+            # Окно запускается в собственной группе процессов systemd: иначе оно
+            # принадлежало бы тому, кто вызвал восстановление (служба автозапуска,
+            # терминал), и могло бы закрыться вместе с ним.
+            if use_scope:
+                argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                        f"--unit=claude-tabs-{plan['id']}-w{wi}", *argv]
             LOG.info("запускаю окно %s: %s", wi + 1, " ".join(shlex.quote(a) for a in argv))
             proc = popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=log_fh, stderr=log_fh, env=os.environ.copy())
@@ -250,6 +259,30 @@ def tab_dir(paths: Paths, plan_id: str, ref: str) -> str | None:
     return tab.get("cwd") or None
 
 
+def claim_session(paths: Paths, sid: str, proc: ProcFS, my_pid: int | None = None) -> int | None:
+    """Записать отметку запуска сессии. Возвращает номер процесса, который уже
+    запускает её (тогда отметка не пишется), или None."""
+    from .common import FileLock
+    my_pid = os.getpid() if my_pid is None else my_pid
+    folder = paths.state_dir / "session-locks"
+    guard = FileLock(folder / f"{sid}.lock")  # дескриптор не наследуется (PEP 446)
+    guard.acquire(timeout=5)
+    try:
+        marker = folder / f"{sid}.json"
+        try:
+            old = json.loads(marker.read_text())
+            st = proc.stat(int(old["pid"]))
+            if int(old["pid"]) != my_pid and st and st.start == str(old.get("start")) and st.state not in ("Z", "X"):
+                return int(old["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        mine = proc.stat(my_pid)
+        atomic_write_json(marker, {"pid": my_pid, "start": mine.start if mine else None, "at": time.time()})
+        return None
+    finally:
+        guard.release()
+
+
 def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
             execvp=os.execvp, sleep=time.sleep) -> int:
     """Выполняется внутри восстановленной вкладки, в интерактивной оболочке
@@ -276,18 +309,15 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
               f"в другой папке Claude работал бы не с теми файлами. Если папка переехала:\n"
               f"  cd <новая папка> && claude --resume {sid}", file=out)
         return 3
-    # Блокировка на сессию: берётся до запуска и через exec переходит к самому
-    # Claude, поэтому держится всё время его жизни. Вторая вкладка с той же
-    # сессией (повторное восстановление, пока первая ещё стартует) её не получит.
-    lock_path = paths.state_dir / "session-locks" / f"{sid}.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(lock_fd)
-        LOG.warning("вкладка %s/%s: сессию %s уже запускает или держит другая вкладка", plan_id, ref, sid)
-        print(f"claude-tabs: сессию «{label}» уже запускает или держит другая вкладка;\n"
+    # Отметка запуска: «эту сессию запустил процесс P со временем старта S».
+    # После exec номер процесса остаётся номером самого Claude, поэтому отметка
+    # действует ровно, пока жив он (а не его дочерние процессы). Вторая вкладка
+    # с той же сессией, пока первая ещё стартует и не появилась в реестре
+    # Claude, получит отказ.
+    holder = claim_session(paths, sid, proc)
+    if holder is not None:
+        LOG.warning("вкладка %s/%s: сессию %s уже запускает процесс %s", plan_id, ref, sid, holder)
+        print(f"claude-tabs: сессию «{label}» уже запускает другая вкладка (процесс {holder});\n"
               f"второй экземпляр испортил бы её журнал. Здесь — обычная оболочка.", file=out)
         return 4
     delay = float(tab.get("delay") or 0)
@@ -298,18 +328,15 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
             LOG.warning("вкладка %s/%s: сессия %s уже работает (процесс %s), второй раз не запускаю", plan_id, ref, sid, s.pid)
             print(f"claude-tabs: сессия «{label}» уже открыта в другом месте (процесс {s.pid}),\n"
                   f"второй экземпляр испортил бы её журнал. Здесь — обычная оболочка.", file=out)
-            os.close(lock_fd)
             return 4
     claude = os.environ.get("CLAUDE_TABS_CLAUDE_BIN") or "claude"
     argv = [claude, "--resume", sid, *tab.get("flags", [])]
     print(f"claude-tabs: возобновляю «{label}» в {short_path(cwd)}", file=out, flush=True)
     LOG.info("вкладка %s/%s: запускаю %s в %s", plan_id, ref, " ".join(shlex.quote(a) for a in argv), cwd)
     os.chdir(cwd)
-    os.set_inheritable(lock_fd, True)
     try:
         execvp(argv[0], argv)
     except OSError as exc:
-        os.close(lock_fd)
         LOG.error("вкладка %s/%s: не удалось запустить %s: %s", plan_id, ref, argv[0], exc)
         print(f"claude-tabs: не удалось запустить {argv[0]}: {exc}", file=out)
         return 5

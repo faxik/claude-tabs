@@ -18,4 +18,7 @@ case "${shell##*/}" in
     "$ct" run-tab "$1" "$2"
     exec "$shell" -i ;;
 esac
+# oh-my-zsh раз в две недели спрашивает «обновиться?» в первой интерактивной
+# оболочке; во вкладке, где сейчас стартует Claude, вопрос задержал бы его.
+export DISABLE_AUTO_UPDATE=true
 exec "$shell" -i -c '"$1" run-tab "$2" "$3"; exec "$0" -i' "$shell" "$ct" "$1" "$2"

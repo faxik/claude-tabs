@@ -93,6 +93,19 @@ class Choice:
     alternatives: list[tuple[Entry, int, str]] = field(default_factory=list)
 
 
+def is_resolved(entry: Entry, resolved) -> bool:
+    """Снимок считается разобранным (восстановлен или отклонён), только пока
+    его не наблюдали заново: если тот же состав снова открыт и таймер обновил
+    запись, пометка больше не действует, иначе после следующей аварии эти
+    сессии не были бы предложены."""
+    if isinstance(resolved, dict):
+        mark = resolved.get(entry.id)
+        if not mark:
+            return False
+        return entry.last_seen <= float(mark.get("at", 0)) + 1
+    return entry.id in resolved
+
+
 def _by_boot(entries: list[Entry]) -> dict[str, list[Entry]]:
     groups: dict[str, list[Entry]] = {}
     for e in entries:  # entries уже по времени, порядок загрузок сохраняется
@@ -101,7 +114,7 @@ def _by_boot(entries: list[Entry]) -> dict[str, list[Entry]]:
 
 
 def choose(entries: list[Entry], live_ids: set[str], current_boot: str,
-           resolved: set[str], now: float | None = None) -> Choice:
+           resolved, now: float | None = None) -> Choice:
     """Какой снимок предложить по умолчанию.
 
     1. Последнее содержательное состояние самой свежей предыдущей загрузки,
@@ -122,11 +135,11 @@ def choose(entries: list[Entry], live_ids: set[str], current_boot: str,
 
     if previous:
         e = last_real(groups[previous[-1]])
-        if e and e.id not in resolved and restorable(e, live_ids):
+        if e and not is_resolved(e, resolved) and restorable(e, live_ids):
             default, source = e, "previous-boot"
         for b in reversed(previous[:-1][-3:]):
             older = last_real(groups[b])
-            if older and older.id not in resolved and now - older.last_seen < 7 * 86400:
+            if older and not is_resolved(older, resolved) and now - older.last_seen < 7 * 86400:
                 n = len(restorable(older, live_ids))
                 if n:
                     alternatives.append((older, n, "более ранняя загрузка"))
@@ -134,7 +147,7 @@ def choose(entries: list[Entry], live_ids: set[str], current_boot: str,
     current = [e for e in groups.get(current_boot, []) if not e.is_empty]
     if current:
         c0 = current[-1]
-        n = len(restorable(c0, live_ids)) if c0.id not in resolved else 0
+        n = len(restorable(c0, live_ids)) if not is_resolved(c0, resolved) else 0
         if n:
             if default is None:
                 default, source = c0, "current-boot"

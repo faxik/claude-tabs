@@ -11,4 +11,11 @@ here=$(dirname "$(readlink -f "$0")")
 ct="$here/claude-tabs"
 shell="${SHELL:-/bin/sh}"
 dir=$("$ct" tab-dir "$1" "$2" 2>/dev/null) && [ -d "$dir" ] && cd -- "$dir"
+case "${shell##*/}" in
+  fish|nu|xonsh|elvish)
+    # Синтаксис $1/$0 этим оболочкам чужой: запускаем помощника отсюда
+    # (без окружения из их файлов настройки), затем саму оболочку.
+    "$ct" run-tab "$1" "$2"
+    exec "$shell" -i ;;
+esac
 exec "$shell" -i -c '"$1" run-tab "$2" "$3"; exec "$0" -i' "$shell" "$ct" "$1" "$2"

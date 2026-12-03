@@ -25,6 +25,16 @@ VALUE_FLAGS = {"--permission-mode", "--model", "--effort", "--agent", "--fallbac
 VARIADIC_FLAGS = {"--add-dir", "--mcp-config", "--allowedTools", "--allowed-tools",
                   "--disallowedTools", "--disallowed-tools"}
 PATH_FLAGS = {"--add-dir", "--plugin-dir", "--mcp-config", "--settings"}
+# Флаги, которые не переносятся, но берут значение: значение отбрасывается
+# вместе с ними, иначе текст вроде «--dangerously-skip-permissions» в значении
+# прочитался бы как флаг.
+DROP_REQUIRED_VALUE = {"--session-id", "--name", "-n", "--system-prompt", "--append-system-prompt",
+                       "--system-prompt-file", "--append-system-prompt-file", "--output-format",
+                       "--input-format", "--max-turns", "--tools", "--betas", "--setting-sources",
+                       "--json-schema", "--permission-prompt-tool", "--max-budget-usd", "--agents",
+                       "--environment", "--plugin-url", "--remote-control-session-name-prefix"}
+DROP_OPTIONAL_VALUE = {"--resume", "-r", "--worktree", "-w", "--from-pr", "--teleport", "--cloud",
+                       "--remote-control", "--debug"}
 
 
 def _absolute(value: str, cwd: str) -> str:
@@ -41,6 +51,8 @@ def filter_flags(argv: list[str], cwd: str) -> list[str]:
     i = 0
     while i < len(args):
         arg = args[i]
+        if arg == "--":
+            break  # дальше только позиционные аргументы (текст запроса)
         if arg.startswith("--") and "=" in arg:
             name, _, inline = arg.partition("=")
         else:
@@ -70,6 +82,12 @@ def filter_flags(argv: list[str], cwd: str) -> list[str]:
                 out.extend(values)
             else:
                 out.extend([name, values[0]])
+            continue
+        if inline is None and name in DROP_REQUIRED_VALUE:
+            i += 2  # флаг и его значение, каким бы оно ни было
+            continue
+        if inline is None and name in DROP_OPTIONAL_VALUE:
+            i += 2 if i + 1 < len(args) and not args[i + 1].startswith("-") else 1
             continue
         i += 1  # позиционный аргумент, выбор сессии или незнакомый флаг — не переносим
     return out

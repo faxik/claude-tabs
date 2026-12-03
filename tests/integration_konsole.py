@@ -83,6 +83,16 @@ def main() -> int:
             got = logs.get(sid)
             check(got is not None and got["cwd"] == str(d) and got["args"] == args,
                   f"{sid}: запущен с {args} в «{d.name}» (получено: {got})")
+        import fcntl
+        lock_fd = os.open(tmp / "state" / "session-locks" / "it-s1.lock", os.O_RDWR)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = False
+        except BlockingIOError:
+            held = True
+        finally:
+            os.close(lock_fd)
+        check(held, "блокировку сессии it-s1 держит запущенный процесс (вторую копию не запустить)")
         tabs = [bus.session_info(svc, s) for s in sessions]
         shell_tab = tabs[1]
         check(shell_tab["fg_pid"] == shell_tab["shell_pid"] and "zsh" in " ".join(proc.cmdline(shell_tab["shell_pid"]))

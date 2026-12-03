@@ -111,6 +111,11 @@ class RunTabTest(unittest.TestCase):
         self.assertEqual(self.run_tab("w0t0"), 0)
         self.assertEqual(self.calls, [("claude", ["claude", "--resume", "S1", "--model", "opus"], str(self.workdir))])
 
+    def test_second_tab_for_same_session_is_refused_while_first_holds_it(self):
+        self.assertEqual(self.run_tab("w0t0"), 0)   # первая вкладка «запустила» Claude и держит блокировку
+        self.assertEqual(self.run_tab("w0t0"), 4)   # вторая с той же сессией — отказ
+        self.assertEqual(len(self.calls), 1)
+
     def test_shell_tab_does_nothing(self):
         self.assertEqual(self.run_tab("w0t1"), 0)
         self.assertEqual(self.calls, [])

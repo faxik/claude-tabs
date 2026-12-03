@@ -29,6 +29,15 @@ class FilterFlagsTest(unittest.TestCase):
         self.assertEqual(filter_flags(["claude", "--add-dir", "a", "/b", "--model", "x"], "/w"),
                          ["--add-dir", "/w/a", "/b", "--model", "x"])
 
+    def test_double_dash_stops_parsing(self):
+        self.assertEqual(filter_flags(["claude", "--model", "m", "--", "--dangerously-skip-permissions"], "/w"),
+                         ["--model", "m"])
+
+    def test_value_of_dropped_flag_is_not_read_as_flag(self):
+        argv = ["claude", "--append-system-prompt", "--dangerously-skip-permissions", "--model", "m"]
+        self.assertEqual(filter_flags(argv, "/w"), ["--model", "m"])
+        self.assertEqual(filter_flags(["claude", "-r", "--model", "m"], "/w"), ["--model", "m"])
+
     def test_unknown_flag_and_its_value_dropped(self):
         self.assertEqual(filter_flags(["claude", "--foo", "bar", "--model", "m"], "/w"), ["--model", "m"])
 

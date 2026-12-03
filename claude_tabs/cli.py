@@ -16,7 +16,7 @@ from .procfs import ProcFS, live_sessions
 from .restore import (build_plan, launch, manual_command, plan_claude_tabs, run_tab, settle_check,
                       tab_dir, verify)
 from .snapshot import observe
-from .store import Store, choose, restorable
+from .store import Store, choose, is_resolved, restorable
 
 STATUS_RU = {"busy": "была занята работой", "idle": "ждала ввода", "waiting": "ждала ответа"}
 
@@ -47,15 +47,14 @@ def _live_ids(paths: Paths, proc: ProcFS) -> set[str]:
 # --- команды ---------------------------------------------------------------
 
 def cmd_save(args, paths: Paths) -> int:
-    if FileLock.held(paths.restore_lock):
-        LOG.debug("снимок пропущен: идёт восстановление")
-        return 0
     if _system_stopping():
         LOG.info("снимок пропущен: система выключается")
         return 0
-    lock = FileLock(paths.save_lock)
+    # Одна блокировка на снимок и восстановление: снимок, снятый посреди
+    # восстановления, записал бы новые вкладки как пустые оболочки.
+    lock = FileLock(paths.restore_lock)
     if not lock.acquire():
-        LOG.debug("снимок пропущен: другой снимок ещё пишется")
+        LOG.debug("снимок пропущен: идёт восстановление или другой снимок")
         return 0
     try:
         proc = ProcFS()
@@ -150,7 +149,7 @@ def cmd_list(args, paths: Paths) -> int:
         mark = []
         if choice.entry and e.id == choice.entry.id:
             mark.append("← предлагается по умолчанию")
-        if e.id in resolved:
+        if is_resolved(e, resolved):
             mark.append("уже восстановлен" if resolved[e.id].get("how") == "restored" else "отклонён")
         span = f"{fmt_time(e.first_seen)} – {fmt_time(e.last_seen)}"
         print(f"  {e.id:<17} {span:<36} {boot_names.get(e.boot_id, '?'):<9} {e.window_count():>4} "
@@ -167,7 +166,7 @@ def _resolve_entry(args_id: str | None, paths: Paths, proc: ProcFS, store: Store
             print(f"Снимка {args_id} нет. Список: claude-tabs list", file=sys.stderr)
             return None, live, None
         return e, live, None
-    choice = choose(store.entries(), live, proc.boot_id(), set(store.resolved()))
+    choice = choose(store.entries(), live, proc.boot_id(), store.resolved())
     return choice.entry, live, choice
 
 
@@ -214,7 +213,7 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
     proc = ProcFS()
     store = Store(paths)
     lock = FileLock(paths.restore_lock)
-    if not dry_run and not lock.acquire():
+    if not dry_run and not lock.acquire(timeout=15):
         print("Восстановление уже идёт в другом процессе.", file=sys.stderr)
         return 1
     try:
@@ -249,11 +248,19 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
         result = verify(paths, plan, proc, interactive=sys.stdout.isatty())
         failed = [t for t in plan_claude_tabs(plan) if not result.get(t["session_id"])]
         unsettled = settle_check(paths, plan, launched, bus, proc)
-        failed += [t for t in unsettled if t not in failed]
-        store.mark_resolved([entry.id], "restored")
+        if unsettled is not None:
+            failed += [t for t in unsettled if t not in failed]
         ok = n - len(failed)
         LOG.info("восстановление %s: запущено %s из %s", plan["id"], ok, n)
         print(f"\nЗапущено {ok} из {n}.")
+        if not failed and unsettled is not None:
+            store.mark_resolved([entry.id], "restored")
+        elif unsettled is None:
+            print("Итоговую проверку (сидит ли каждая сессия во вкладке нового окна) выполнить не удалось;\n"
+                  "снимок остаётся предложенным: claude-tabs restore откроет то, что ещё не работает.")
+        else:
+            print("Снимок остаётся предложенным: когда причина устранена, «claude-tabs restore» откроет\n"
+                  "только то, что ещё не работает.")
         for t in failed:
             print(f"  не запустилась «{t.get('title') or t.get('name') or t['session_id']}»; посмотрите её вкладку или вручную:\n"
                   f"    {manual_command(t)}")
@@ -292,7 +299,7 @@ def cmd_prompt(args, paths: Paths) -> int:
     try:
         proc = ProcFS()
         store = Store(paths)
-        choice = choose(store.entries(), _live_ids(paths, proc), proc.boot_id(), set(store.resolved()))
+        choice = choose(store.entries(), _live_ids(paths, proc), proc.boot_id(), store.resolved())
         if not choice.entry:
             LOG.info("уведомление не нужно: восстанавливать нечего")
             return 0
@@ -354,7 +361,7 @@ def cmd_status(args, paths: Paths) -> int:
               f"сессий Claude {len(last.claude_tabs())}")
     else:
         print("Снимков пока нет.")
-    choice = choose(entries, _live_ids(paths, proc), proc.boot_id(), set(store.resolved()))
+    choice = choose(entries, _live_ids(paths, proc), proc.boot_id(), store.resolved())
     if choice.entry:
         print(f"По умолчанию предлагается: {choice.entry.id} — не открыто {len(choice.restorable)}")
     else:

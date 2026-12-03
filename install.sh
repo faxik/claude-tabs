@@ -19,11 +19,14 @@ for a in "$@"; do
   esac
 done
 
-case "$REPO" in
-  *[[:space:]\;]*) echo "Путь к проекту содержит пробел или «;»: $REPO" >&2
-                   echo "Konsole режет команду вкладки по пробелам, поэтому перенесите проект в путь без них." >&2
-                   exit 1 ;;
-esac
+for p in "$REPO" "$HOME"; do
+  case "$p" in
+    *[!A-Za-z0-9._/-]*) echo "Путь содержит пробел или особые символы: $p" >&2
+                        echo "Konsole режет команду вкладки по пробелам, а пути подставляются в файлы настроек," >&2
+                        echo "поэтому допустимы только латинские буквы, цифры и . _ / -" >&2
+                        exit 1 ;;
+  esac
+done
 for c in python3 konsole notify-send systemctl; do
   command -v "$c" >/dev/null 2>&1 || { echo "Не найдена программа $c" >&2; exit 1; }
 done

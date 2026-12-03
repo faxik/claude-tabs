@@ -73,10 +73,19 @@ class ChooseTest(unittest.TestCase):
 
     def test_resolved_entry_not_offered_and_live_sessions_skipped(self):
         a = entry([["x", "y"]], "A", 10)
-        self.assertIsNone(choose([a], set(), "B", {a.id}).entry)
+        self.assertIsNone(choose([a], set(), "B", {a.id: {"how": "restored", "at": 10}}).entry)
         c = choose([a], {"x"}, "B", set())
         self.assertEqual([t["session_id"] for t in c.restorable], ["y"])
         self.assertIsNone(choose([a], {"x", "y"}, "B", set()).entry)
+
+    def test_resolution_expires_when_composition_is_observed_again(self):
+        # Konsole упала, вкладки восстановлены, таймер увидел тот же состав и
+        # обновил запись: после следующей перезагрузки её надо предлагать снова.
+        b = entry([["x", "y"]], "A", 10, 100)
+        resolved = {b.id: {"how": "restored", "at": 100}}
+        self.assertIsNone(choose([b], set(), "B", resolved).entry)
+        b.last_seen = 300
+        self.assertIs(choose([b], set(), "B", resolved).entry, b)
 
     def test_older_boot_is_hint_not_default(self):
         a = entry([["x", "y"]], "A", 10)

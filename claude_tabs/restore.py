@@ -1,6 +1,7 @@
 """Восстановление: план, запуск окон Konsole и помощник внутри вкладки."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -17,6 +18,7 @@ from .procfs import ProcFS, live_sessions
 PLAN_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
 TAB_REF_RE = re.compile(r"w(\d+)t(\d+)")
 SAFE_TOKEN_RE = re.compile(r"[^\s;]+")
+SESSION_ID_RE = re.compile(r"[0-9A-Za-z_-]{1,100}")
 
 
 def new_plan_id() -> str:
@@ -197,21 +199,25 @@ def verify(paths: Paths, plan: dict, proc: ProcFS, timeout: float | None = None,
 
 
 def settle_check(paths: Paths, plan: dict, launched: list[dict], bus, proc: ProcFS,
-                 wait: float = 2.0, sleep=time.sleep) -> list[dict]:
+                 wait: float = 2.0, sleep=time.sleep) -> list[dict] | None:
     """Через пару секунд после запуска убедиться, что каждая сессия живёт
     именно во вкладке нового окна. Возвращает вкладки плана, которые не
     закрепились (например, оболочка вкладки завершилась и сессия осталась без
-    терминала). Такое наблюдалось один раз из многих прогонов; причина не
+    терминала), или None, если проверить не удалось (тогда успехом это не считается). Такое наблюдалось один раз из многих прогонов; причина не
     установлена, поэтому проверка обязательна, а не «на всякий случай»."""
     from .snapshot import observe  # локальный импорт: snapshot зависит от konsole
     if bus is None:
         return []
-    sleep(wait)
-    try:
-        snap = observe(bus, proc, paths.sessions_dir)
-    except Exception as exc:  # noqa: BLE001
-        LOG.warning("итоговая проверка не выполнена: %s", exc)
-        return []
+    snap = None
+    for attempt in range(3):
+        sleep(wait)
+        try:
+            snap = observe(bus, proc, paths.sessions_dir)
+            break
+        except Exception as exc:  # noqa: BLE001 — например, соседнее окно закрылось во время опроса
+            LOG.warning("итоговая проверка, попытка %s: %s", attempt + 1, exc)
+    if snap is None:
+        return None
     services = {w["service"] for w in launched if w.get("service")}
     attached = {t["session_id"] for w in snap["windows"] if w["service"] in services
                 for t in w["tabs"] if t["kind"] == "claude"}
@@ -261,12 +267,29 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
         return 0
     sid, cwd = tab["session_id"], tab["cwd"]
     label = tab.get("title") or tab.get("name") or sid
+    if not SESSION_ID_RE.fullmatch(sid):
+        print(f"claude-tabs: странный идентификатор сессии {sid!r}, не запускаю.", file=out)
+        return 2
     if not os.path.isdir(cwd):
         LOG.warning("вкладка %s/%s: папки %s нет, сессия %s не запущена", plan_id, ref, cwd, sid)
         print(f"claude-tabs: папки {cwd} больше нет, поэтому сессию «{label}» я не запускаю:\n"
               f"в другой папке Claude работал бы не с теми файлами. Если папка переехала:\n"
               f"  cd <новая папка> && claude --resume {sid}", file=out)
         return 3
+    # Блокировка на сессию: берётся до запуска и через exec переходит к самому
+    # Claude, поэтому держится всё время его жизни. Вторая вкладка с той же
+    # сессией (повторное восстановление, пока первая ещё стартует) её не получит.
+    lock_path = paths.state_dir / "session-locks" / f"{sid}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        LOG.warning("вкладка %s/%s: сессию %s уже запускает или держит другая вкладка", plan_id, ref, sid)
+        print(f"claude-tabs: сессию «{label}» уже запускает или держит другая вкладка;\n"
+              f"второй экземпляр испортил бы её журнал. Здесь — обычная оболочка.", file=out)
+        return 4
     delay = float(tab.get("delay") or 0)
     if delay > 0:
         sleep(delay)
@@ -275,15 +298,18 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
             LOG.warning("вкладка %s/%s: сессия %s уже работает (процесс %s), второй раз не запускаю", plan_id, ref, sid, s.pid)
             print(f"claude-tabs: сессия «{label}» уже открыта в другом месте (процесс {s.pid}),\n"
                   f"второй экземпляр испортил бы её журнал. Здесь — обычная оболочка.", file=out)
+            os.close(lock_fd)
             return 4
     claude = os.environ.get("CLAUDE_TABS_CLAUDE_BIN") or "claude"
     argv = [claude, "--resume", sid, *tab.get("flags", [])]
     print(f"claude-tabs: возобновляю «{label}» в {short_path(cwd)}", file=out, flush=True)
     LOG.info("вкладка %s/%s: запускаю %s в %s", plan_id, ref, " ".join(shlex.quote(a) for a in argv), cwd)
     os.chdir(cwd)
+    os.set_inheritable(lock_fd, True)
     try:
         execvp(argv[0], argv)
     except OSError as exc:
+        os.close(lock_fd)
         LOG.error("вкладка %s/%s: не удалось запустить %s: %s", plan_id, ref, argv[0], exc)
         print(f"claude-tabs: не удалось запустить {argv[0]}: {exc}", file=out)
         return 5

@@ -9,13 +9,12 @@ from .common import LOG, fmt_time, plural
 from .store import Choice
 
 
-def programs_text(programs: list[str], limit: int = 4) -> str:
-    """Фраза для уведомления: какие программы запустятся вместе с сессиями."""
+def programs_text(programs: list[str]) -> str:
+    """Фраза для уведомления: какие программы запустятся вместе с сессиями. Все до
+    одной: кнопка запускает ровно этот список, «и ещё N» было бы согласием вслепую."""
     if not programs:
         return ""
-    shown = "; ".join(programs[:limit])
-    more = f" и ещё {len(programs) - limit}" if len(programs) > limit else ""
-    return f" В оболочках запустятся: {shown}{more}."
+    return f" В оболочках запустятся: {'; '.join(programs)}."
 
 
 def body_text(choice: Choice, programs: list[str] | None = None) -> str:

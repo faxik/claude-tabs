@@ -32,7 +32,7 @@ RULE_KEYS = frozenset({"programs", "exe", "args", "restore", "capture", "capture
 ARGS_KEYS = frozenset({"short", "long", "values", "min", "max", "order", "files", "paths"})
 # Версия логики проверки: входит в отпечаток правила, поэтому решения, принятые
 # старой (более мягкой) проверкой, после обновления не исполняются.
-CHECK_VERSION = 1
+CHECK_VERSION = 2
 MAX_ARGS = 64
 MAX_ARGV_BYTES = 4096
 CAPTURE_TIMEOUT = 2.0
@@ -503,7 +503,10 @@ def same_program(argv0: str, exe: str | None, cwd: str | None, env: dict) -> boo
     if "/" in argv0:
         found = os.path.join(cwd or "/", argv0)
     else:
-        found = shutil.which(argv0, path=env.get("PATH", os.defpath))
+        # Относительные и пустые элементы PATH оболочка отсчитывала от папки запуска,
+        # а не от папки, где работает claude-tabs.
+        path = os.pathsep.join(os.path.join(cwd or "/", d) for d in env.get("PATH", os.defpath).split(os.pathsep))
+        found = shutil.which(argv0, path=path)
     return bool(found) and os.path.realpath(found) == os.path.realpath(_live_exe(exe))
 
 

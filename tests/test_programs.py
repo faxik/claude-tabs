@@ -340,6 +340,13 @@ class SameProgramTest(unittest.TestCase):
         self.assertTrue(REAL_SAME("./ssh", str(self.bin / "ssh"), str(self.bin), {}))
         self.assertTrue(REAL_SAME("ssh", str(self.bin / "ssh") + " (deleted)", "/", self.env))
 
+    def test_relative_path_entries_count_from_launch_dir(self):
+        launch = self.bin.parent
+        rel = os.path.relpath(self.bin, launch)
+        self.assertTrue(REAL_SAME("ssh", str(self.bin / "ssh"), str(launch), {"PATH": rel}))
+        self.assertTrue(REAL_SAME("ssh", str(self.bin / "ssh"), str(self.bin), {"PATH": ""}))   # пустой элемент — папка запуска
+        self.assertFalse(REAL_SAME("ssh", str(self.bin / "ssh"), "/", {"PATH": rel}))
+
     def test_other_or_missing_file(self):
         self.assertFalse(REAL_SAME("sh", str(self.bin / "ssh"), "/", self.env))
         self.assertFalse(REAL_SAME("nope", str(self.bin / "ssh"), "/", self.env))
@@ -718,7 +725,9 @@ class PromptTextTest(unittest.TestCase):
     def test_notification_names_programs(self):
         from claude_tabs.prompt import programs_text
         self.assertIn("ssh myhost.local", programs_text(["ssh myhost.local", "vim a"]))
-        self.assertIn("и ещё 2", programs_text(["a", "b", "c", "d", "e", "f"]))
+        text = programs_text(["a", "b", "c", "d", "e", "f"])
+        self.assertTrue(all(f" {x}" in text for x in "abcdef"), text)   # кнопка запускает все — названы все
+        self.assertNotIn("ещё", text)
         self.assertEqual(programs_text([]), "")
 
     def test_notification_body_is_escaped(self):

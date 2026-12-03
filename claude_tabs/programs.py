@@ -493,8 +493,17 @@ def inspect_pane(tab: dict, proc: ProcFS, rules: RuleSet, temp_dirs=TEMP_DIRS) -
     if st0 is None or st0.ppid != sh:
         return refuse("программа запущена не прямо из оболочки панели (через su, sudo, другую программу)")
     tty = proc.fd_target(sh, 0)
-    if not tty or any(proc.fd_target(fg, fd) != tty for fd in (0, 1, 2)):
+    # Ввод — терминал панели; вывод — терминал или /dev/null: настоящий ssh после входа
+    # (ControlMaster/ControlPersist) сам подменяет свой вывод на /dev/null, держа терминал
+    # в копиях дескрипторов (замерено 03.12.2026), и строгая проверка отвергала бы его всегда.
+    if (not tty or proc.fd_target(fg, 0) != tty
+            or any(proc.fd_target(fg, fd) not in (tty, "/dev/null") for fd in (1, 2))):
         return refuse("ввод или вывод программы не терминал панели (конвейер или перенаправление)")
+    # Конвейер «ssh h | tee log»: соседи по конвейеру — дети той же оболочки в той же группе
+    # процессов. Свои дети программы не в счёт (ssh -J держит в своей группе вспомогательный ssh).
+    if any(p != fg and s is not None and s.pgrp == fg and s.ppid == sh
+           for p in proc.pids() for s in [proc.stat(p)]):
+        return refuse("программа — часть конвейера (… | …)")
     if proc.uid(fg) != proc.uid(sh) or any(proc.namespace(fg, k) != proc.namespace(sh, k) for k in ("mnt", "net")):
         return refuse("программа работает от другого пользователя или в другом пространстве имён")
     env_fg, env_sh = proc.environ(fg) or {}, proc.environ(sh) or {}
@@ -658,7 +667,9 @@ EXAMPLE = """# ~/.config/claude-tabs/programs.toml — какие програм
 # [tmux]
 # enabled = false
 
-# Добавить разрешённый параметр -o к встроенному правилу ssh (остальное остаётся):
+# Добавить разрешённый параметр -o к встроенному правилу ssh. Остальные ключи правила
+# остаются, но список values для -o заменяется целиком — перечислите все нужные
+# (встроенный список — в claude_tabs/programs.toml):
 # [ssh.args]
 # values = { o = ["Port=*", "User=*", "ServerAliveInterval=*", "StrictHostKeyChecking=*"] }
 

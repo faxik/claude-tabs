@@ -46,9 +46,11 @@ class Sandbox:
 
 
 def add_proc(fs: FakeSystem, pid, ppid, argv, cwd, *, tty=TTY, fds=None, env=None, exe=None, comm=None,
-             ns=("mnt:[1]", "net:[2]"), start=1000):
+             ns=("mnt:[1]", "net:[2]"), start=1000, pgrp=None):
     fs.process(pid, ppid, argv, cwd=cwd, start=start)
     d = fs.proc / str(pid)
+    rest = ["S", str(ppid), str(pid if pgrp is None else pgrp)] + ["0"] * 16 + [str(start), "0", "0"]
+    (d / "stat").write_text(f"{pid} ({os.path.basename(argv[0])[:15]}) " + " ".join(rest) + "\n")
     (d / "fd").mkdir()
     for fd, target in enumerate(fds or (tty, tty, tty)):
         os.symlink(target, d / "fd" / str(fd))
@@ -320,6 +322,26 @@ class InspectTest(PaneCase):
     def test_redirected_io_refused(self):
         self.prog(["ssh", "h"], fds=(TTY, "pipe:[77]", TTY))
         self.assertIn("перенаправление", self.inspect()["refused"])
+
+    def test_logged_in_ssh_with_output_on_dev_null_accepted(self):
+        # форма дескрипторов настоящего ssh после входа (замер 03.12.2026):
+        # 0 и 2 — терминал, 1 — /dev/null, терминал — в копиях 4, 5, 6
+        self.prog(["ssh", "myhost.local"], fds=(TTY, "/dev/null", TTY, "socket:[1]", TTY, TTY, TTY))
+        self.assertEqual(self.inspect().get("command"), ["ssh", "myhost.local"])
+
+    def test_input_not_from_terminal_refused(self):
+        self.prog(["ssh", "h"], fds=("/dev/null", TTY, TTY))
+        self.assertIn("перенаправление", self.inspect()["refused"])
+
+    def test_pipeline_partner_refused(self):
+        self.prog(["ssh", "h"], fds=(TTY, "/dev/null", TTY))
+        add_proc(self.fs, 201, 100, ["tee", "log"], str(self.sb.work), pgrp=200, fds=("pipe:[5]", TTY, TTY))
+        self.assertIn("конвейер", self.inspect()["refused"])
+
+    def test_own_child_in_group_accepted(self):
+        self.prog(["ssh", "-J", "bastion", "h"])
+        add_proc(self.fs, 201, 200, ["ssh", "-W", "[h]:22", "bastion"], str(self.sb.work), pgrp=200)
+        self.assertEqual(self.inspect().get("command"), ["ssh", "-J", "bastion", "h"])
 
     def test_other_namespace_refused(self):
         self.prog(["ssh", "h"], ns=("mnt:[1]", "net:[99]"))

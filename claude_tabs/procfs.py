@@ -15,6 +15,7 @@ class ProcStat:
     ppid: int
     state: str
     start: str  # поле 22 /proc/<pid>/stat: время старта в тиках от загрузки
+    pgrp: int = 0  # поле 5: группа процессов (у конвейера оболочки она общая)
 
 
 class ProcFS:
@@ -27,7 +28,7 @@ class ProcFS:
         try:
             data = (self.root / str(pid) / "stat").read_text()
             rest = data.rsplit(")", 1)[1].split()
-            return ProcStat(pid=pid, ppid=int(rest[1]), state=rest[0], start=rest[19])
+            return ProcStat(pid=pid, ppid=int(rest[1]), state=rest[0], start=rest[19], pgrp=int(rest[2]))
         except (OSError, IndexError, ValueError):
             return None
 

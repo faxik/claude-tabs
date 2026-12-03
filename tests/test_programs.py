@@ -711,6 +711,25 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(json.loads(dump_json({"a": v}))["a"], v)
         self.assertIn("Заголовок", dump_json({"t": "Заголовок"}))
 
+    def test_program_reaches_disk_when_tab_layout_is_unchanged(self):
+        # Таймер обычно застаёт тот же состав вкладок: запись обновляется, а не
+        # создаётся. Программа, запущенная в уже открытой панели, должна дойти до
+        # диска, а завершившаяся — исчезнуть с него.
+        from claude_tabs.store import Store
+        from tests.test_store import snap
+        root = Path(tempfile.mkdtemp())
+        paths = Paths(root / "claude", root / "state", root / "config")
+        Store(paths).record(snap([["x", "s"]], "A", 10))
+        s2 = snap([["x", "s"]], "A", 20)
+        s2["machine_id"] = "m1"
+        s2["windows"][0]["tabs"][1]["program"] = {"rule": "ssh", "command": ["ssh", "h"]}
+        self.assertFalse(Store(paths).record(s2)[1])
+        got = Store(paths).entries()[-1].snapshot
+        self.assertEqual(got["windows"][0]["tabs"][1]["program"]["command"], ["ssh", "h"])
+        self.assertEqual(got["machine_id"], "m1")
+        Store(paths).record(snap([["x", "s"]], "A", 30))
+        self.assertNotIn("program", Store(paths).entries()[-1].snapshot["windows"][0]["tabs"][1])
+
     def test_empty_arguments_kept(self):
         fs = FakeSystem()
         try:

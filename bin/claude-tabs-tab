@@ -6,8 +6,10 @@
 # 2. Если в панели была программа из правил (ssh, vim, tmux…) и оболочка — zsh
 #    или bash, запускает оболочку через обёртку из ../shell: та читает обычные
 #    файлы настройки пользователя и затем запускает программу обычным заданием
-#    (Ctrl+Z и fg работают, команда — в истории). Аргументы программы — файл с
-#    нулевыми байтами, который печатает «claude-tabs program-argv».
+#    (Ctrl+Z и fg работают, команда — в истории). Папка панели и аргументы
+#    программы — файл с нулевыми байтами, который печатает «claude-tabs
+#    program-argv» (папка не через $(…): подстановка срезала бы концевые
+#    переводы строки в её имени).
 # 3. Иначе запускает интерактивную оболочку пользователя, чтобы окружение было
 #    как при обычном запуске (PATH из .zshrc и т. п.), и в ней «claude-tabs
 #    run-tab», который для вкладки с Claude заменяет себя на «claude --resume …».
@@ -23,7 +25,7 @@ export DISABLE_AUTO_UPDATE=true
 case "${shell##*/}" in
   zsh|bash)
     if argv=$("$ct" program-argv "$1" "$2"); then
-      export CLAUDE_TABS_ARGV="$argv" CLAUDE_TABS_DIR="$dir"
+      export CLAUDE_TABS_ARGV="$argv"
       if [ "${shell##*/}" = zsh ]; then
         [ -n "${ZDOTDIR+x}" ] && export CLAUDE_TABS_USER_ZDOTDIR="$ZDOTDIR"
         export ZDOTDIR="$wrap/zsh"

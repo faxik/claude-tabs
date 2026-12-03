@@ -18,6 +18,7 @@ from claude_tabs.store import Entry
 from tests.fakes import FakeSystem
 
 TTY = "/dev/pts/7"
+REAL_SAME = P.same_program   # в PaneCase и CaptureTest подменяется: поддельный /proc, настоящих файлов нет
 
 
 def rules_with(text: str = "") -> P.RuleSet:
@@ -71,6 +72,9 @@ class PaneCase(unittest.TestCase):
         self.rules = rules_with()
         add_proc(self.fs, 100, 1, ["zsh"], str(self.sb.work), exe="/usr/bin/zsh")
         self.proc = ProcFS(self.fs.proc)
+        same = mock.patch.object(P, "same_program", lambda *a: True)
+        same.start()
+        self.addCleanup(same.stop)
 
     def tearDown(self):
         self.fs.close()
@@ -143,6 +147,29 @@ class LoadTest(unittest.TestCase):
                 self.assertTrue(rs.by_name("a").broken, what)
                 self.assertEqual(len(rs.errors), 1)
 
+    def test_broken_programs_list_still_denies_named_programs(self):
+        rs = rules_with('[deny_ssh]\nprograms = ["ssh", 1]\n')
+        self.assertIsNone(rs.fatal)
+        self.assertTrue(rs.match(["ssh"]).broken)
+        self.assertTrue(rules_with('[deny_ssh]\nprograms = ["/usr/bin/ssh"]\n').match(["ssh"]).broken)
+
+    def test_programs_without_any_name_disables_all(self):
+        rs = rules_with('[deny_ssh]\nprograms = [1]\n')
+        self.assertIsNotNone(rs.fatal)
+        self.assertIsNone(rs.match(["ssh"]))
+
+    def test_loader_never_raises(self):
+        texts = {"число в 5000 цифр": "[a]\nenabled = " + "1" * 5000 + "\n",
+                 "вложенность глубже стека": "x = " + "[" * 5000 + "]" * 5000 + "\n",
+                 "дата вместо true": "[a]\nenabled = 1979-05-27\n",
+                 "правило — не таблица": "ssh = 5\n"}
+        for what, text in texts.items():
+            with self.subTest(what):
+                rs = rules_with(text)
+                self.assertTrue(rs.fatal or rs.errors, what)
+                self.assertIsNone(rs.match(["ssh"]) if rs.fatal else None)
+        self.assertTrue(rules_with("ssh = 5\n").match(["ssh"]).broken)
+
     def test_rule_without_args_allows_only_bare_program(self):
         rs = rules_with("[htop]\n")
         self.assertIsNone(args_ok(rs, "htop", ["htop"]))
@@ -182,7 +209,8 @@ class GrammarTest(unittest.TestCase):
                      ["ssh", "-o", "Port=22 RemoteCommand=x", "h"], ["ssh", "-L", "1:h:2", "h"],
                      ["ssh", "-R", "1:h:2", "h"], ["ssh", "-D", "1080", "h"], ["ssh", "-N", "h"], ["ssh", "-f", "h"],
                      ["ssh", "-W", "h:22", "g"], ["ssh", "-O", "exit", "h"], ["ssh", "-M", "h"], ["ssh", "-T", "h"],
-                     ["ssh", "-F", "one-shot.conf", "h"], ["ssh", "-G", "h"], ["ssh"], ["ssh", "-p"]):
+                     ["ssh", "-F", "one-shot.conf", "h"], ["ssh", "-G", "h"], ["ssh"], ["ssh", "-p"],
+                     ["ssh", "-oIdentityFile=/tmp/k", "h"]):
             with self.subTest(argv):
                 self.assertIsNotNone(args_ok(self.rs, "ssh", argv))
 
@@ -195,7 +223,8 @@ class GrammarTest(unittest.TestCase):
     def test_vim_commands_refused(self):
         for argv in (["vim", "-c", "!x", "a"], ["vim", "--cmd", "x"], ["vim", "-S", "s.vim"], ["vim", "-s", "keys"],
                      ["vim", "-w", "out"], ["vim", "-o2", "a"], ["vim", "-o2c!x", "a"], ["vim", "-Rc", "x"],
-                     ["vim", "--cleanx"], ["vim", "--cl"], ["vim", "--clean=1"]):
+                     ["vim", "--cleanx"], ["vim", "--cl"], ["vim", "--clean=1"],
+                     ["vim", "-nb", "f"], ["vim", "-Rnb", "f"], ["vim", "-b", "f"]):
             with self.subTest(argv):
                 self.assertIsNotNone(args_ok(self.rs, "vim", argv))
 
@@ -296,6 +325,27 @@ class FilesTest(unittest.TestCase):
         self.assertIsNone(P.check_paths([str(self.sb.work / "id_ed25519"), "none"], str(self.sb.work), {}, tmp))
 
 
+class SameProgramTest(unittest.TestCase):
+    def setUp(self):
+        self.bin = Path(tempfile.mkdtemp())
+        for n in ("ssh", "sh", "vim.basic"):
+            (self.bin / n).write_text("#!/bin/true\n")
+            (self.bin / n).chmod(0o755)
+        os.symlink(self.bin / "vim.basic", self.bin / "vim")
+        self.env = {"PATH": str(self.bin)}
+
+    def test_path_lookup_and_symlinks(self):
+        self.assertTrue(REAL_SAME("ssh", str(self.bin / "ssh"), "/", self.env))
+        self.assertTrue(REAL_SAME("vim", str(self.bin / "vim.basic"), "/", self.env))
+        self.assertTrue(REAL_SAME("./ssh", str(self.bin / "ssh"), str(self.bin), {}))
+        self.assertTrue(REAL_SAME("ssh", str(self.bin / "ssh") + " (deleted)", "/", self.env))
+
+    def test_other_or_missing_file(self):
+        self.assertFalse(REAL_SAME("sh", str(self.bin / "ssh"), "/", self.env))
+        self.assertFalse(REAL_SAME("nope", str(self.bin / "ssh"), "/", self.env))
+        self.assertFalse(REAL_SAME("ssh", None, "/", self.env))
+
+
 # --- процесс панели ----------------------------------------------------------------
 
 class InspectTest(PaneCase):
@@ -371,6 +421,30 @@ class InspectTest(PaneCase):
         self.prog([str(self.sb.tmp / "ssh"), "h"])
         self.assertIn("временной", self.inspect()["refused"])
 
+    def bin_with(self, *names):
+        d = self.sb.work / "bin"
+        d.mkdir(exist_ok=True)
+        for n in names:
+            (d / n).write_text("#!/bin/true\n")
+            (d / n).chmod(0o755)
+        return d
+
+    def test_argv0_naming_another_file_refused(self):
+        d = self.bin_with("ssh", "sh")
+        with mock.patch.object(P, "same_program", REAL_SAME):
+            self.prog(["sh", "host"], comm="ssh", exe=str(d / "ssh"), env={"PATH": str(d)})
+            self.assertIn("не тот файл", self.inspect()["refused"])
+
+    def test_argv0_naming_running_file_accepted(self):
+        d = self.bin_with("ssh")
+        with mock.patch.object(P, "same_program", REAL_SAME):
+            self.prog(["ssh", "host"], exe=str(d / "ssh"), env={"PATH": str(d)})
+            self.assertEqual(self.inspect().get("command"), ["ssh", "host"])
+
+    def test_upgraded_executable_still_matches_rule(self):
+        self.prog(["ssh", "h"], exe="/usr/bin/ssh (deleted)")
+        self.assertEqual(self.inspect().get("command"), ["ssh", "h"])
+
     def test_claude_is_never_a_program(self):
         rs = rules_with('[claude]\nargs = "any"\n')
         self.prog(["claude", "--resume", "abc"], exe="/home/me/.local/bin/claude")
@@ -419,6 +493,9 @@ class CaptureTest(unittest.TestCase):
             tabs.append({"kind": "shell", "shell_pid": sh, "fg_pid": fg})
         self.snap = {"windows": [{"tabs": tabs}]}
         self.proc = ProcFS(self.fs.proc)
+        same = mock.patch.object(P, "same_program", lambda *a: True)
+        same.start()
+        self.addCleanup(same.stop)
 
     def tearDown(self):
         self.fs.close()
@@ -460,7 +537,10 @@ class CaptureTest(unittest.TestCase):
         self.assertIn("времени", self.snap["windows"][0]["tabs"][0]["program"]["refused"])
 
     def test_fatal_rules_record_nothing(self):
-        P.annotate(self.snap, self.proc, rules_with("[x\n"), machine_id="m1", capture=lambda *a: self.fail())
+        # правила при этом есть: запрет держится на признаке fatal, а не на пустом списке
+        rs = P.RuleSet(self.rules.rules, [], "файл правил с ошибкой", None)
+        self.assertIsNotNone(rs.match(["tmux"]))
+        P.annotate(self.snap, self.proc, rs, machine_id="m1", capture=lambda *a: self.fail())
         self.assertNotIn("program", self.snap["windows"][0]["tabs"][0])
 
 
@@ -535,6 +615,16 @@ class PlanTest(unittest.TestCase):
         prog = {**self.prog, "refused": "лишние аргументы", "command": None}
         self.assertEqual(self.pane(prog)["program_why"], "лишние аргументы")
 
+    def test_consent_limits_what_runs(self):
+        self.assertEqual(self.pane(consent={("/w", ("ssh", "h"))})["command"], ["ssh", "h"])
+        self.assertIn("уведомлении", self.pane(consent=set())["program_why"])
+        self.assertIn("уведомлении", self.pane(consent={("/other", ("ssh", "h"))})["program_why"])
+
+    def test_corrupted_program_record_does_not_break_plan(self):
+        pane = self.pane(prog={"names": 5, "rule": "ssh"})
+        self.assertNotIn("command", pane)
+        self.assertIn("не разобрана", pane["program_why"])
+
     def test_without_rules_nothing_runs(self):
         self.assertNotIn("command", self.pane(rules=None))
 
@@ -562,7 +652,8 @@ class LaunchTest(unittest.TestCase):
     def test_argv_file_holds_exact_bytes(self):
         code, text = self.argv_call("w0t0")
         self.assertEqual(code, 0)
-        self.assertEqual(Path(text.strip()).read_bytes(), b"ssh\0-i\0\0h\0\xff\0")
+        self.assertEqual(Path(text.strip()).read_bytes(),
+                         os.fsencode(str(self.work)) + b"\0" + b"ssh\0-i\0\0h\0\xff\0")
 
     def test_second_launch_of_same_pane_refused(self):
         self.assertEqual(self.argv_call("w0t0")[0], 0)
@@ -594,6 +685,19 @@ class LaunchTest(unittest.TestCase):
                                  programs=True), 4)
 
 
+class FishChdirTest(unittest.TestCase):
+    def setUp(self):
+        LaunchTest.setUp(self)
+
+    def test_unreachable_dir_refuses_without_exec(self):
+        self.work.chmod(0)
+        self.addCleanup(self.work.chmod, 0o755)
+        ex = mock.Mock()
+        out = mock.Mock()
+        self.assertEqual(run_tab(self.paths, self.pid, "w0t0", ProcFS(), out=out, execvp=ex, programs=True), 3)
+        ex.assert_not_called()
+
+
 class StorageTest(unittest.TestCase):
     def test_non_utf8_argv_survives_snapshot_write(self):
         v = b"vim \xff.txt".decode("utf-8", "surrogateescape")
@@ -616,6 +720,17 @@ class PromptTextTest(unittest.TestCase):
         self.assertIn("ssh myhost.local", programs_text(["ssh myhost.local", "vim a"]))
         self.assertIn("и ещё 2", programs_text(["a", "b", "c", "d", "e", "f"]))
         self.assertEqual(programs_text([]), "")
+
+    def test_notification_body_is_escaped(self):
+        from claude_tabs import prompt
+        from claude_tabs.store import Choice
+        sent = []
+        choice = mock.Mock(spec=Choice)
+        with mock.patch.object(prompt, "body_text", lambda c, p: "Открыть? В оболочках запустятся: vim '<!--x'."), \
+                mock.patch.object(prompt.shutil, "which", lambda n: "/usr/bin/notify-send"):
+            prompt.ask(choice, runner=lambda cmd, **kw: sent.append(cmd) or mock.Mock(stdout="restore", returncode=0))
+        self.assertIn("&lt;!--x", sent[0][-1])
+        self.assertNotIn("<!--", sent[0][-1])
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@
 # команда (ssh хост команда), -o RemoteCommand/ProxyCommand/LocalCommand, туннели
 # и проброс портов (-L -R -D -W -w -g -N -f), управление соединением (-O -M),
 # -T, -G, -s и -F (разовый файл настроек мог бы нести команду или туннель).
+# IdentityFile только через -i: путь в -o IdentityFile=… не проверить на
+# временные папки, а значение -i проверяется.
 [ssh]
 programs = ["ssh"]
 exe = ["ssh"]
@@ -21,8 +23,7 @@ min = 1
 max = 1
 values = { o = [
   "AddKeysToAgent=*", "Compression=*", "ConnectTimeout=*", "ForwardAgent=*",
-  "ForwardX11=*", "ForwardX11Trusted=*", "IdentitiesOnly=*", "IdentityFile=*",
-  "Port=*", "PreferredAuthentications=*", "PubkeyAuthentication=*",
+  "ForwardX11=*", "ForwardX11Trusted=*", "IdentitiesOnly=*", "Port=*", "PreferredAuthentications=*", "PubkeyAuthentication=*",
   "ServerAliveCountMax=*", "ServerAliveInterval=*", "User=*",
 ] }
 
@@ -30,13 +31,16 @@ values = { o = [
 # -S, -s, -w, -W (выполняют команды или сценарии), «-» (стандартный ввод),
 # адреса (scp://…) и временные файлы (так редактор открывают git и zsh).
 # -o2/-O2/-p2 не принимаются: у разбора нет «необязательного значения».
+# -b (двоичный режим) не принимается: vim читает «nb» внутри связки ключей
+# (-nb, -Rnb) как подключение к серверу NetBeans (vim.basic собран с ним), а
+# разбор claude-tabs увидел бы безобидные -n и -b.
 [vim]
 programs = ["vim", "vi", "view", "vimdiff", "rvim", "rview", "nvim"]
 exe = ["vim", "vim.*", "nvim"]
 restore = ["{argv}"]
 
 [vim.args]
-short = "RdbMmnNCZyoOp"
+short = "RdMmnNCZyoOp"
 long = ["clean", "noplugin"]
 files = true
 

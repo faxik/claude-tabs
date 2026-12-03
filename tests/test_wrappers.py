@@ -84,10 +84,11 @@ class WrapperCase:
 
     def launch(self, args=ARGS, keys=(), workdir=None, rc_extra="", argv_path=None):
         argvfile = self.tmp / "argv"
-        argvfile.write_bytes(b"".join(a + b"\0" for a in [os.fsencode(str(self.probe))] + list(args)))
+        d = self.work if workdir is None else workdir
+        argvfile.write_bytes(b"".join(a + b"\0" for a in [os.fsencode(str(d)), os.fsencode(str(self.probe))] + list(args)))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ZDOTDIR", "CLAUDE_TABS", "BASH_ENV"))}
         env.update(HOME=str(self.home), TERM="xterm-256color", PROBE_OUT=str(self.out), HISTFILE=str(self.tmp / "hist"),
-                   CLAUDE_TABS_ARGV=str(argv_path or argvfile), CLAUDE_TABS_DIR=str(workdir or self.work), PS1="$ ",
+                   CLAUDE_TABS_ARGV=str(argv_path or argvfile), PS1="$ ",
                    ORDER_LOG=str(self.hooklog))
         hook = f"echo hook >> {self.hooklog}"
         if self.shell == "zsh":
@@ -124,6 +125,16 @@ class WrapperCase:
 
     def test_missing_dir_blocks_launch(self):
         self.assertEqual(self.launch(args=[b"x"], workdir=self.tmp / "gone"), [])
+
+    def test_empty_dir_record_blocks_launch(self):
+        self.assertEqual(self.launch(args=[b"x"], workdir=""), [])
+
+    def test_dir_with_trailing_newline_kept(self):
+        nl = self.tmp / "proj\n"
+        nl.mkdir()
+        (self.tmp / "proj").mkdir()
+        runs = self.launch(args=[b"x"], workdir=nl)
+        self.assertEqual([r["cwd"] for r in runs], [str(nl)], self.text[-400:])
 
     def test_no_argv_file_no_launch(self):
         self.assertEqual(self.launch(args=[b"x"], argv_path=self.tmp / "missing"), [])

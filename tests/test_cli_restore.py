@@ -105,5 +105,62 @@ class DoRestoreResolutionTest(unittest.TestCase):
         self.assertNotIn(self.entry.id, self.store.resolved())
 
 
+class PromptConsentTest(unittest.TestCase):
+    """Кнопка «Восстановить» запускает только программы, названные в уведомлении:
+    уведомление составлено раньше, чем план, по которому идёт запуск."""
+
+    def setUp(self):
+        from claude_tabs.programs import load_rules, read_machine_id
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.paths = Paths(root / "claude", root / "state", root / "config")
+        self.paths.config_dir.mkdir(parents=True)
+        rule = load_rules(self.paths.config_dir).by_name("ssh")
+        s = snap([["x", "s"]], "A", 10)
+        s["machine_id"] = read_machine_id()
+        s["windows"][0]["tabs"][1]["program"] = {"rule": "ssh", "fingerprint": rule.fingerprint, "names": ["ssh"],
+                                                 "argv": ["ssh", "h"], "command": ["ssh", "h"]}
+        Store(self.paths).record(s)
+        self.saved = {n: getattr(cli, n) for n in ("launch", "verify", "settle_check", "KonsoleBus")}
+        self.plans = []
+        cli.launch = lambda paths, plan, bus, **kw: self.plans.append(plan) or [{"window": 0, "service": "new", "problems": []}]
+        cli.KonsoleBus = lambda: object()
+        cli.verify = lambda paths, plan, proc, interactive=False: {"x": True}
+        cli.settle_check = lambda paths, plan, launched, bus, proc: []
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(cli, n, v)
+        self.tmp.cleanup()
+
+    def click_restore(self, before_click):
+        import types
+        from unittest import mock
+        from claude_tabs import prompt
+        shown = []
+
+        def ask(choice, runner=None, programs=None):
+            shown.append(list(programs or []))
+            before_click()
+            return "restore"
+        with mock.patch.object(prompt, "ask", ask), mock.patch.object(prompt, "notify_result", lambda *a, **k: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_prompt(types.SimpleNamespace(wait=0, delay=0), self.paths)
+        return shown
+
+    def commands(self):
+        return [t.get("command") for p in self.plans for w in p["windows"] for t in w["tabs"] if t["kind"] == "shell"]
+
+    def test_named_program_runs(self):
+        self.assertEqual(self.click_restore(lambda: None), [["ssh h"]])
+        self.assertEqual(self.commands(), [["ssh", "h"]])
+
+    def test_program_not_named_does_not_run(self):
+        rules = self.paths.config_dir / "programs.toml"
+        rules.write_text("[x\n")                        # испорчен, пока уведомление на экране…
+        self.assertEqual(self.click_restore(rules.unlink), [[]])   # …исправлен до нажатия
+        self.assertEqual(self.commands(), [None])
+
+
 if __name__ == "__main__":
     unittest.main()

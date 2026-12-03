@@ -15,6 +15,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import stat as stat_mod
 import subprocess
@@ -113,11 +114,24 @@ def _name_matches(name: str, program: str) -> bool:
 
 def load_rules(config_dir, builtin_file: Path = BUILTIN_FILE) -> RuleSet:
     """Встроенные правила, затем пользовательские. Никогда не поднимает
-    исключений: ошибка в правилах не должна срывать снимки и Claude."""
+    исключений: ошибка в правилах не должна срывать снимки и Claude. Всё
+    непредвиденное (число в 5000 цифр, вложенность глубже стека — tomllib
+    отвечает на них ValueError и RecursionError) — как испорченный файл:
+    программы не запускаются."""
+    try:
+        return _load_rules(config_dir, builtin_file)
+    except Exception as exc:  # noqa: BLE001
+        msg = (f"правила программ не загружены ({type(exc).__name__}: {exc}); "
+               f"программы не запускаются (Claude и снимки работают как обычно)")
+        LOG.error(msg)
+        return RuleSet([], [msg], msg, Path(config_dir) / "programs.toml")
+
+
+def _load_rules(config_dir, builtin_file: Path) -> RuleSet:
     user_file = Path(config_dir) / "programs.toml"
     try:
         builtin = tomllib.loads(Path(builtin_file).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except Exception as exc:  # noqa: BLE001
         msg = f"встроенные правила ({builtin_file}) не прочитаны: {exc}; программы не запускаются"
         LOG.error(msg)
         return RuleSet([], [msg], msg, user_file)
@@ -125,7 +139,7 @@ def load_rules(config_dir, builtin_file: Path = BUILTIN_FILE) -> RuleSet:
         user = tomllib.loads(user_file.read_text(encoding="utf-8"))
     except FileNotFoundError:
         user = {}
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except Exception as exc:  # noqa: BLE001 — и ValueError, RecursionError из tomllib
         # Не «пользовательских правил нет», а «ни одного»: иначе испорченный файл
         # молча вернул бы встроенное правило, которое человек отключил.
         msg = (f"файл правил {user_file} не прочитан ({exc}); пока он с ошибкой, "
@@ -134,20 +148,30 @@ def load_rules(config_dir, builtin_file: Path = BUILTIN_FILE) -> RuleSet:
         return RuleSet([], [msg], msg, user_file)
     rules, errors = [], []
     for name in list(user) + [n for n in builtin if n not in user]:
+        raw = user[name] if name in user else builtin[name]
         if name in user and name in builtin:
-            raw, source = _merge(builtin[name], user[name]), "встроенное, изменено вами"
-        elif name in user:
-            raw, source = user[name], "ваше"
+            source = "встроенное, изменено вами"
         else:
-            raw, source = builtin[name], "встроенное"
-        fp = _fingerprint(name, raw)
+            source = "ваше" if name in user else "встроенное"
+        fp = ""
         try:
+            if name in user and name in builtin:
+                raw = _merge(builtin[name], user[name])
+            fp = _fingerprint(name, raw)
             rules.append(_build(name, raw, source, fp))
-        except RuleError as exc:
+        except Exception as exc:  # noqa: BLE001 — RuleError и всё непредвиденное
             msg = f"правило [{name}] ({source}) отброшено: {exc}"
             errors.append(msg)
             LOG.warning(msg)
-            rules.append(Rule(name=name, source=source, programs=_names_of(name, raw), fingerprint=fp,
+            names = _names_of(name, raw)
+            if names is None:
+                # Отброшенное правило запрещает свои программы; если из programs не
+                # понять, какие это, запрет мог бы не сработать — значит, не запускать ничего.
+                fatal = (f"правило [{name}] ({source}): в programs не понять, какие программы оно "
+                         f"запрещает; пока это так, программы не запускаются")
+                LOG.warning(fatal)
+                return RuleSet([], errors + [fatal], fatal, user_file)
+            rules.append(Rule(name=name, source=source, programs=names, fingerprint=fp,
                               enabled=False, broken=str(exc)))
     return RuleSet(rules, errors, None, user_file)
 
@@ -169,11 +193,16 @@ def _fingerprint(name: str, raw) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-def _names_of(name: str, raw) -> tuple:
+def _names_of(name: str, raw) -> tuple | None:
+    """Имена, которые запрещает отброшенное правило: всё, что в programs похоже на
+    имя (последняя часть пути), а без programs — имя правила. None — programs есть,
+    но имён в нём не найти."""
     progs = raw.get("programs") if isinstance(raw, dict) else None
-    if isinstance(progs, list) and progs and all(isinstance(p, str) and p for p in progs):
-        return tuple(progs)
-    return (name,)
+    if progs is None:
+        return (name,)
+    items = [progs] if isinstance(progs, str) else progs if isinstance(progs, list) else []
+    found = tuple(dict.fromkeys(os.path.basename(p) for p in items if isinstance(p, str) and os.path.basename(p)))
+    return found or None
 
 
 def _clean(text: str, what: str, allow_tab: bool = False) -> str:
@@ -458,6 +487,26 @@ def read_machine_id(path: str = "/etc/machine-id") -> str | None:
         return None
 
 
+def _live_exe(exe: str) -> str:
+    # После обновления пакета работающий файл заменён: ядро дописывает « (deleted)»,
+    # а повтор найдёт по тому же пути новую версию — её и сравниваем.
+    return exe.removesuffix(" (deleted)")
+
+
+def same_program(argv0: str, exe: str | None, cwd: str | None, env: dict) -> bool:
+    """Повтор запустит argv[0] так же, как оболочка: по PATH программы или по пути от
+    папки запуска. Это должен быть тот самый файл, что работает сейчас
+    (/proc/<pid>/exe): иначе проверялся один исполняемый файл, а запустится другой
+    (процесс ssh с argv[0] «/bin/sh» вернулся бы как «/bin/sh host»)."""
+    if not exe:
+        return False
+    if "/" in argv0:
+        found = os.path.join(cwd or "/", argv0)
+    else:
+        found = shutil.which(argv0, path=env.get("PATH", os.defpath))
+    return bool(found) and os.path.realpath(found) == os.path.realpath(_live_exe(exe))
+
+
 def inspect_pane(tab: dict, proc: ProcFS, rules: RuleSet, temp_dirs=TEMP_DIRS) -> dict | None:
     """Программа переднего плана панели-оболочки: запись для снимка или None,
     если ни одно правило к ней не относится (тогда её аргументы не хранятся)."""
@@ -511,12 +560,14 @@ def inspect_pane(tab: dict, proc: ProcFS, rules: RuleSet, temp_dirs=TEMP_DIRS) -
         return refuse("программа запущена через обёртку (LD_PRELOAD: torsocks, proxychains и т. п.)")
     exe = proc.exe(fg)
     rec["exe"] = exe
-    if rule.exe and not any(fnmatch.fnmatchcase(os.path.basename(exe or ""), p) for p in rule.exe):
+    if rule.exe and not any(fnmatch.fnmatchcase(os.path.basename(_live_exe(exe or "")), p) for p in rule.exe):
         return refuse(f"исполняемый файл {exe} не тот, что ждёт правило ({', '.join(rule.exe)})")
+    shell_cwd = proc.cwd(sh)
+    if not same_program(argv[0], exe, shell_cwd, env_fg):
+        return refuse(f"по имени {argv[0]} повтор нашёл бы не тот файл, что работает сейчас ({exe})")
     why, pos, path_values = check_args_full(argv, rule.args)
     if why:
         return refuse(why)
-    shell_cwd = proc.cwd(sh)
     why = check_paths(path_values + ([argv[0]] if "/" in argv[0] else []), shell_cwd, env_fg, temp_dirs)
     if why:
         return refuse(why)

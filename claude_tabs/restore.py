@@ -47,7 +47,8 @@ def window_alive(w: dict, alive: set) -> bool:
 def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool = False, *,
                current_boot: str | None = None, alive_windows: set | None = None,
                skip_shells: bool = False, extra: list[dict] | None = None,
-               rules=None, machine_id: str | None = None, programs: bool = True) -> dict:
+               rules=None, machine_id: str | None = None, programs: bool = True,
+               consent: set | None = None) -> dict:
     """Что именно откроем.
 
     Уже работающие сессии и повторы пропускаются. Оболочки не открываются, если
@@ -103,10 +104,19 @@ def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool 
                         "foreground": t.get("foreground", "")}
                 prog = t.get("program")
                 if prog:
-                    cmd, why = plan_command(prog, rules, machine_id=machine_id,
-                                            snapshot_machine=snap.get("machine_id"), enabled=programs)
-                    pane["program_line"] = program_line(prog)
-                    pane["program_rule"] = prog.get("rule")
+                    try:
+                        cmd, why = plan_command(prog, rules, machine_id=machine_id,
+                                                snapshot_machine=snap.get("machine_id"), enabled=programs)
+                        line, rule_name = program_line(prog), prog.get("rule")
+                    except Exception as exc:  # noqa: BLE001 — запись программы не должна срывать Claude
+                        cmd, why, line, rule_name = None, f"запись программы в снимке не разобрана ({exc})", "?", None
+                    if cmd and consent is not None and (t["cwd"], tuple(cmd)) not in consent:
+                        # Кнопка «Восстановить» запускает без плана: только то, что
+                        # уведомление назвало (оно составлено чуть раньше и могло
+                        # разойтись с этим планом).
+                        cmd, why = None, "не была названа в уведомлении; запустить можно вручную"
+                    pane["program_line"] = line
+                    pane["program_rule"] = rule_name
                     if cmd:
                         pane["command"] = cmd
                     else:
@@ -493,11 +503,13 @@ def _program_pane(paths: Paths, plan_id: str, ref: str, err) -> tuple[dict | Non
     return tab, 0
 
 
-def claim_program(paths: Paths, plan_id: str, ref: str, cmd: list[str]) -> Path | None:
-    """Файл аргументов (каждый завершён нулевым байтом) — он же отметка «панель
-    плана запущена»: создаётся с O_EXCL, поэтому второй запуск той же панели
-    того же плана (ручное деление восстановленной панели: Konsole запускает в
-    новой части ту же команду) программу не повторяет."""
+def claim_program(paths: Paths, plan_id: str, ref: str, cwd: str, cmd: list[str]) -> Path | None:
+    """Файл аргументов: первая запись — папка панели, затем аргументы; каждая
+    завершена нулевым байтом. Папка едет здесь же, а не через подстановку $(…)
+    в оболочке: та срезала бы концевые переводы строки и увела бы запуск в
+    соседнюю папку. Файл — он же отметка «панель плана запущена»: второй запуск
+    той же панели того же плана (ручное деление восстановленной панели: Konsole
+    запускает в новой части ту же команду) программу не повторяет."""
     path = paths.launch_dir / f"{plan_id}.{ref}.argv"
     path.parent.mkdir(parents=True, exist_ok=True)
     # Сначала полный файл под временным именем, затем жёсткая ссылка на
@@ -506,7 +518,7 @@ def claim_program(paths: Paths, plan_id: str, ref: str, cmd: list[str]) -> Path 
     fd, tmp = tempfile.mkstemp(prefix=f".{plan_id}.{ref}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(b"".join(os.fsencode(a) + b"\0" for a in cmd))
+            fh.write(b"".join(os.fsencode(a) + b"\0" for a in [cwd, *cmd]))
             fh.flush()
             os.fsync(fh.fileno())
         try:
@@ -526,7 +538,7 @@ def program_argv(paths: Paths, plan_id: str, ref: str, out=sys.stdout, err=sys.s
     tab, code = _program_pane(paths, plan_id, ref, err)
     if tab is None:
         return code
-    path = claim_program(paths, plan_id, ref, tab["command"])
+    path = claim_program(paths, plan_id, ref, tab["cwd"], tab["command"])
     if path is None:
         LOG.debug("вкладка %s/%s: программа этой панели уже запускалась, повторно не запускаю", plan_id, ref)
         return 4
@@ -555,11 +567,16 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
             ptab, code = _program_pane(paths, plan_id, ref, out)
             if ptab is None:
                 return code
-            if claim_program(paths, plan_id, ref, ptab["command"]) is None:
+            if claim_program(paths, plan_id, ref, ptab["cwd"], ptab["command"]) is None:
                 return 4
             argv = ptab["command"]
             LOG.info("вкладка %s/%s: запускаю %s в %s", plan_id, ref, shlex.join(argv), ptab["cwd"])
-            os.chdir(ptab["cwd"])
+            try:
+                os.chdir(ptab["cwd"])
+            except OSError as exc:
+                print(f"claude-tabs: не перейти в {ptab['cwd']} ({exc.strerror}), "
+                      f"поэтому «{shlex.join(argv)}» я не запускаю.", file=out)
+                return 3
             try:
                 execvp(argv[0], argv)
             except OSError as exc:

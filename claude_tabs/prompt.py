@@ -1,6 +1,7 @@
 """Уведомление при входе в систему: «найден снимок, восстановить?»."""
 from __future__ import annotations
 
+import html
 import shutil
 import subprocess
 
@@ -49,7 +50,9 @@ def ask(choice: Choice, runner=subprocess.run, programs: list[str] | None = None
         return None
     cmd = [exe, "--app-name=claude-tabs", "--icon=utilities-terminal", "--urgency=critical", "--wait",
            "--action=restore=Восстановить", "--action=dismiss=Не нужно",
-           "Вкладки Claude Code", body_text(choice, programs)]
+           # Plasma читает тело уведомления как разметку: имя файла вида «<!--» спрятало
+           # бы остаток текста, в том числе список программ, на который дают согласие.
+           "Вкладки Claude Code", html.escape(body_text(choice, programs), quote=False)]
     LOG.debug("уведомление: %s", cmd)
     res = runner(cmd, capture_output=True, text=True)
     action = (res.stdout or "").strip().splitlines()[-1:] or [""]

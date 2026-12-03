@@ -4,12 +4,16 @@
 # До файлов пользователя: аргументы (каждый завершён нулевым байтом) читаются как
 # данные, служебные переменные снимаются, функция определяется (псевдонимы
 # пользователя её тело не задевают).
+# Первая запись файла — папка панели, остальные — аргументы.
 __ct_cmd=()
+__ct_dir=
 if [ -n "${CLAUDE_TABS_ARGV-}" ] && [ -r "$CLAUDE_TABS_ARGV" ]; then
-  while IFS= read -r -d '' __ct_a; do __ct_cmd+=("$__ct_a"); done < "$CLAUDE_TABS_ARGV"
+  {
+    IFS= read -r -d '' __ct_dir
+    while IFS= read -r -d '' __ct_a; do __ct_cmd+=("$__ct_a"); done
+  } < "$CLAUDE_TABS_ARGV"
 fi
-__ct_dir=${CLAUDE_TABS_DIR-}
-unset CLAUDE_TABS_ARGV CLAUDE_TABS_DIR __ct_a
+unset CLAUDE_TABS_ARGV __ct_a
 __ct_run() {
   local -a keep=() cmd=("${__ct_cmd[@]}")
   local item dir=$__ct_dir
@@ -19,10 +23,9 @@ __ct_run() {
   PROMPT_COMMAND=("${keep[@]}")
   unset __ct_cmd __ct_dir
   (( ${#cmd[@]} )) || return 0
+  [ -n "$dir" ] || return 0
   history -s -- "${cmd[*]@Q}"
-  if [ -n "$dir" ]; then
-    builtin cd -- "$dir" || return 0
-  fi
+  builtin cd -- "$dir" || return 0
   command -- "${cmd[@]}"
 }
 [ -r /etc/bash.bashrc ] && . /etc/bash.bashrc

@@ -64,8 +64,13 @@ def _show_template(items) -> str:
 
 
 def _plan_programs(plan: dict) -> list[str]:
-    return [t.get("program_line") or shlex.join(t["command"])
-            for w in plan["windows"] for t in w["tabs"] if t.get("command")]
+    """Что запустится — сами команды запуска (у tmux это не та строка, что была в панели)."""
+    return [shlex.join(t["command"]) for w in plan["windows"] for t in w["tabs"] if t.get("command")]
+
+
+def _plan_consent(plan: dict) -> set:
+    """Программы, названные в уведомлении: (папка, команда). Кнопка запускает только их."""
+    return {(t["cwd"], tuple(t["command"])) for w in plan["windows"] for t in w["tabs"] if t.get("command")}
 
 
 # --- команды ---------------------------------------------------------------
@@ -300,7 +305,7 @@ def _alive_windows(bus, proc: ProcFS) -> set:
 
 
 def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool, delay: float,
-               from_prompt: bool = False, choice=None, programs: bool = True) -> int:
+               from_prompt: bool = False, choice=None, programs: bool = True, consent: set | None = None) -> int:
     proc = ProcFS()
     store = Store(paths)
     lock = FileLock(paths.restore_lock)
@@ -321,8 +326,9 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
                 LOG.warning("не удалось узнать, какие окна Konsole открыты (%s): оболочки будут открыты все", exc)
         plan = build_plan(entry, live, delay=delay, all_windows=all_windows, current_boot=boot,
                           alive_windows=alive, skip_shells=store.attempted_in_boot(entry.id, boot),
-                          extra=choice.extra if pinned else None, rules=load_rules(paths.config_dir),
-                          machine_id=read_machine_id(), programs=programs)
+                          extra=choice.extra if pinned else None,
+                          rules=load_rules(paths.config_dir) if programs else None,
+                          machine_id=read_machine_id(), programs=programs, consent=consent)
         n = len(plan_claude_tabs(plan))
         progs = _plan_programs(plan)
         what = f"закреплённый вами {fmt_time(choice.pinned_at)} снимок" if pinned else "снимок"
@@ -435,18 +441,20 @@ def cmd_prompt(args, paths: Paths) -> int:
         # запустятся, названы в самом уведомлении. Окна здесь считаются закрытыми:
         # восстановление может открыть меньше названного, но не больше.
         try:
-            progs = _plan_programs(build_plan(
+            shown = build_plan(
                 choice.entry, _live_ids(paths, proc), current_boot=proc.boot_id(),
                 skip_shells=store.attempted_in_boot(choice.entry.id, proc.boot_id()),
                 extra=choice.extra if choice.source == "pinned" else None,
-                rules=load_rules(paths.config_dir), machine_id=read_machine_id()))
+                rules=load_rules(paths.config_dir), machine_id=read_machine_id())
+            progs, consent = _plan_programs(shown), _plan_consent(shown)
         except Exception:  # noqa: BLE001 — без списка программ они не запускаются (см. ниже)
             LOG.exception("список программ для уведомления не составлен")
-            progs = None
+            progs, consent = None, None
         action = ask(choice, programs=progs or [])
         if action == "restore":
             return do_restore(paths, choice.entry, yes=True, dry_run=False, all_windows=False,
-                              delay=args.delay, from_prompt=True, choice=choice, programs=progs is not None)
+                              delay=args.delay, from_prompt=True, choice=choice, programs=progs is not None,
+                              consent=consent)
         if action == "dismiss":
             store.mark_resolved([choice.entry.id] + ([choice.base.id] if choice.base else []), "dismissed")
             if choice.source == "pinned":

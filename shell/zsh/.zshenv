@@ -8,14 +8,18 @@
 # 2. Возвращается ZDOTDIR пользователя, читается его .zshenv.
 # 3. ZDOTDIR снова указывает сюда, чтобы zsh прочитал .zshrc обёртки: тот вернёт
 #    ZDOTDIR, прочитает .zshrc пользователя и поставит одноразовый запуск.
+# Первая запись файла — папка панели, остальные — аргументы.
 typeset -ga __ct_cmd
 __ct_cmd=()
+typeset -g __ct_dir=
 if [[ -n ${CLAUDE_TABS_ARGV-} && -r ${CLAUDE_TABS_ARGV} ]]; then
-  while IFS= builtin read -r -d '' __ct_a; do __ct_cmd+=("$__ct_a"); done < "$CLAUDE_TABS_ARGV"
+  {
+    IFS= builtin read -r -d '' __ct_dir
+    while IFS= builtin read -r -d '' __ct_a; do __ct_cmd+=("$__ct_a"); done
+  } < "$CLAUDE_TABS_ARGV"
 fi
-typeset -g __ct_dir=${CLAUDE_TABS_DIR-}
 typeset -g __ct_wrap_dir=$ZDOTDIR
-unset CLAUDE_TABS_ARGV CLAUDE_TABS_DIR __ct_a
+unset CLAUDE_TABS_ARGV __ct_a
 # Один раз перед первым приглашением: команда — в историю (повтор: стрелка вверх),
 # переход в папку панели (не вышло — программа не запускается: относительные имена
 # файлов значили бы другое), запуск обычным заданием этой оболочки (Ctrl+Z, fg).
@@ -28,10 +32,9 @@ __ct_run() {
   cmd=("${__ct_cmd[@]}")
   local dir=$__ct_dir
   unset __ct_cmd __ct_dir
+  [[ -n $dir ]] || return 0
   builtin print -rs -- "${(j: :)${(@q-)cmd}}"
-  if [[ -n $dir ]]; then
-    builtin cd -q -- "$dir" || return 0
-  fi
+  builtin cd -q -- "$dir" || return 0
   command -- "${cmd[@]}"
 }
 if (( ${+CLAUDE_TABS_USER_ZDOTDIR} )); then

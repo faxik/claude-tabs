@@ -6,6 +6,7 @@ from pathlib import Path
 
 from claude_tabs.common import Paths
 from claude_tabs.procfs import ProcFS
+from claude_tabs.layout import leaves
 from claude_tabs.restore import build_plan, konsole_command, run_tab, save_plan, tab_dir
 from tests.fakes import FakeSystem
 from tests.test_store import entry
@@ -63,20 +64,125 @@ class KonsoleCommandTest(unittest.TestCase):
 
 
 class SettleCheckTest(unittest.TestCase):
-    def test_reports_session_not_attached_to_new_window(self):
+    """Проверка взаимно однозначная: каждая сессия Claude должна сидеть в той
+    панели нового окна, которая ей назначена, а не «где-нибудь»."""
+
+    def check(self, snap, launched):
         from claude_tabs import restore as r
-        plan = {"windows": [{"tabs": [{"kind": "claude", "session_id": "A"}, {"kind": "claude", "session_id": "B"}]}]}
-        snap = {"windows": [{"service": "new", "tabs": [{"kind": "claude", "session_id": "A"}]},
-                            {"service": "old", "tabs": [{"kind": "claude", "session_id": "B"}]}]}
         import claude_tabs.snapshot as s
+        plan = {"windows": [{"tabs": [{"kind": "claude", "session_id": "A"}, {"kind": "claude", "session_id": "B"},
+                                      {"kind": "shell", "cwd": "/"}]}]}
         orig = s.observe
         s.observe = lambda bus, proc, sessions_dir: snap
         try:
             paths = Paths(Path("/x"), Path("/y"), Path("/z"))
-            missing = r.settle_check(paths, plan, [{"service": "new"}], bus=object(), proc=None, sleep=lambda x: None)
+            return r.settle_check(paths, plan, launched, bus=object(), proc=None, sleep=lambda x: None)
         finally:
             s.observe = orig
-        self.assertEqual([t["session_id"] for t in missing], ["B"])
+
+    launched = [{"window": 0, "service": "new", "pane_sessions": {0: "1", 1: "2", 2: "3"}}]
+
+    def test_each_session_in_its_own_pane(self):
+        snap = {"windows": [{"service": "new", "tabs": [
+            {"kind": "claude", "session_id": "A", "konsole_session": "1"},
+            {"kind": "claude", "session_id": "B", "konsole_session": "2"},
+            {"kind": "shell", "konsole_session": "3"}]}]}
+        self.assertEqual(self.check(snap, self.launched), [])
+
+    def test_session_in_wrong_pane_or_other_window_is_reported(self):
+        snap = {"windows": [
+            {"service": "new", "tabs": [{"kind": "claude", "session_id": "B", "konsole_session": "1"},
+                                        {"kind": "shell", "konsole_session": "2"},
+                                        {"kind": "shell", "konsole_session": "3"}]},
+            {"service": "old", "tabs": [{"kind": "claude", "session_id": "A", "konsole_session": "1"}]}]}
+        self.assertEqual([t["session_id"] for t in self.check(snap, self.launched)], ["A", "B"])
+
+    def test_unknown_mapping_is_not_success(self):
+        self.assertIsNone(self.check({"windows": []}, [{"window": 0, "service": "new", "pane_sessions": None}]))
+
+
+class SplitPlanTest(unittest.TestCase):
+    """Деление экрана в плане: из дерева убираются пропущенные панели, вторая
+    сессия той же панели встаёт отдельной вкладкой сразу после своей, текущая
+    панель и оболочки — по правилам."""
+
+    def entry(self, tabs, layout, boot="A", current=0):
+        from claude_tabs.store import Entry
+        w = {"service": "org.kde.konsole-7", "window": "/Windows/1", "konsole_start": 99,
+             "current_index": current, "tabs": tabs, "layout": layout}
+        s = {"version": 2, "taken_at": 1, "boot_id": boot, "windows": [w], "outside": []}
+        return Entry("e1", 1, 1, 1, boot, [], s)
+
+    @staticmethod
+    def c(sid, ks, extra=False):
+        return {"kind": "claude", "session_id": sid, "cwd": "/w", "flags": [], "konsole_session": ks, "extra": extra}
+
+    @staticmethod
+    def sh(ks):
+        return {"kind": "shell", "cwd": "/s", "konsole_session": ks}
+
+    def test_tree_follows_plan_indexes_and_prunes_live_pane(self):
+        tabs = [self.c("a", "1"), self.c("b", "2"), self.c("c", "3"), self.sh("4")]
+        layout = [{"o": "h", "sizes": [20, 30, 50], "c": ["1", "2", "3"]}, "4"]
+        plan = build_plan(self.entry(tabs, layout, current=2), {"b"})
+        w = plan["windows"][0]
+        self.assertEqual([t.get("session_id", "shell") for t in w["tabs"]], ["a", "c", "shell"])
+        self.assertEqual(w["layout"], [{"o": "h", "sizes": [29, 71], "c": [0, 1]}, 2])  # 20 и 50 из 70
+        self.assertEqual(w["current_index"], 1)
+
+    def test_extra_session_gets_own_tab_after_its_pane_even_if_pane_pruned(self):
+        tabs = [self.c("a", "1"), self.c("b", "2"), self.c("x", "2", extra=True), self.c("d", "5")]
+        layout = [{"o": "v", "sizes": None, "c": ["1", "2"]}, "5"]
+        plan = build_plan(self.entry(tabs, layout), {"b"})
+        w = plan["windows"][0]
+        self.assertEqual([t["session_id"] for t in w["tabs"]], ["a", "x", "d"])
+        self.assertEqual(w["layout"], [0, 1, 2])
+        self.assertEqual(sorted(i for t in w["layout"] for i in leaves(t)), list(range(len(w["tabs"]))))
+
+    def test_shells_of_a_window_still_open_in_this_boot_are_skipped(self):
+        tabs = [self.c("a", "1"), self.sh("2")]
+        e = self.entry(tabs, [{"o": "h", "sizes": None, "c": ["1", "2"]}], boot="B")
+        same = build_plan(e, set(), current_boot="B", alive_windows={("org.kde.konsole-7", "/Windows/1", 99)})
+        self.assertEqual([t["kind"] for t in same["windows"][0]["tabs"]], ["claude"])
+        self.assertEqual(same["windows"][0]["layout"], [0])
+        # Тот же номер процесса, но другой Konsole (другое время старта) — окно не то же.
+        other = build_plan(e, set(), current_boot="B", alive_windows={("org.kde.konsole-7", "/Windows/1", 5)})
+        self.assertEqual([t["kind"] for t in other["windows"][0]["tabs"]], ["claude", "shell"])
+        later = build_plan(e, set(), current_boot="C", alive_windows={("org.kde.konsole-7", "/Windows/1", 99)})
+        self.assertEqual([t["kind"] for t in later["windows"][0]["tabs"]], ["claude", "shell"])
+
+
+class TitleTest(unittest.TestCase):
+    def test_custom_title_format_restored_default_left_alone(self):
+        from claude_tabs.restore import apply_titles
+        from tests.fake_konsole import FakeKonsole
+        k = FakeKonsole()
+        s1, s2 = (k.session_of[k.open_tab(["x"])] for _ in range(2))
+        w = {"tabs": [{"title_format": ["Общий куратор · проект-29", "(%u) %H"]},
+                      {"title_format": ["%d : %n", "(%u) %H"]}]}
+        self.assertEqual(apply_titles(k, "s", w, {0: s1, 1: s2}), 1)
+        self.assertEqual(k.title_formats("s", s1)[0], "Общий куратор · проект-29")
+        self.assertEqual([c for c in k.calls if c[0] == "setTabTitleFormat"],
+                         [("setTabTitleFormat", s1, 0, "Общий куратор · проект-29")])
+
+    def test_title_format_travels_from_snapshot_to_plan(self):
+        e = entry([["x", "s"]], "A", 10)
+        for t in e.snapshot["windows"][0]["tabs"]:
+            t["title_format"] = ["Имя · " + t["kind"], "%H"]
+        tabs = build_plan(e, set())["windows"][0]["tabs"]
+        self.assertEqual([t["title_format"][0] for t in tabs], ["Имя · claude", "Имя · shell"])
+
+
+class SlotLinesTest(unittest.TestCase):
+    def test_slot_line_before_split_tab_and_none_without_dbus(self):
+        from claude_tabs.restore import window_lines
+        w = {"tabs": [{}, {}, {}], "layout": [0, {"o": "h", "sizes": None, "c": [1, 2]}]}
+        self.assertEqual(window_lines(w, True), [("pane", 0), ("slot", 1), ("pane", 1), ("pane", 2)])
+        self.assertEqual(window_lines(w, False), [("pane", 0), ("pane", 1), ("pane", 2)])
+        argv, content = konsole_command(Path("/opt/ct/bin/claude-tabs-tab"), "20261203-142200-abcd", 0, [{"kind": "shell", "cwd": "/"}] * 3, Path("/t"),
+                                        window_lines(w, True), Path("/opt/ct/bin/claude-tabs-slot"))
+        self.assertEqual(content.splitlines()[1], "command: /opt/ct/bin/claude-tabs-slot")
+        self.assertEqual(argv[-1], "w0t2")
 
 
 class RunTabTest(unittest.TestCase):

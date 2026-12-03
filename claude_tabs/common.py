@@ -57,6 +57,16 @@ class Paths:
         return self.state_dir / "resolved.json"
 
     @property
+    def pinned_file(self) -> Path:
+        """Снимок, закреплённый командой claude-tabs pin (полная копия записи)."""
+        return self.state_dir / "pinned.json"
+
+    @property
+    def attempts_file(self) -> Path:
+        """Какие снимки уже восстанавливали хотя бы раз (чтобы не открывать оболочки повторно)."""
+        return self.state_dir / "attempts.json"
+
+    @property
     def restore_lock(self) -> Path:
         return self.state_dir / "restore.lock"
 

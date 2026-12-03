@@ -109,6 +109,38 @@ class ChooseTest(unittest.TestCase):
         self.assertEqual([alt[0] for alt in c.alternatives], [a])
 
 
+class PinTest(unittest.TestCase):
+    def pin(self, e, boot="A", at=5.0):
+        from claude_tabs.store import Pin
+        return Pin(e, at, boot)
+
+    def test_careful_exit_before_reboot(self):
+        # Человек выходил из сессий по одной, таймер записывал каждое уменьшение.
+        e1 = entry([["x", "y", "z"]], "A", 10)
+        steps = [entry([["x", "y", "s"]], "A", 130), entry([["x", "s", "s"]], "A", 250),
+                 entry([["s", "s", "s"]], "A", 370, 900)]
+        entries = [e1, *steps]
+        self.assertIsNone(choose(entries, set(), "B", {}).entry)          # без закрепления — нечего предложить
+        c = choose(entries, set(), "B", {}, pin=self.pin(e1))
+        self.assertIs(c.entry, e1)
+        self.assertEqual(c.source, "pinned")
+        self.assertEqual([t["session_id"] for t in c.restorable], ["x", "y", "z"])
+
+    def test_sessions_opened_after_pin_are_added_not_lost(self):
+        e1 = entry([["x", "y"]], "A", 10)
+        e2 = entry([["x", "y", "w"]], "A", 200)
+        c = choose([e1, e2], set(), "B", {}, pin=self.pin(e1))
+        self.assertEqual([t["session_id"] for t in c.restorable], ["x", "y", "w"])
+        self.assertEqual([t["session_id"] for t in c.extra], ["w"])
+        self.assertIs(c.base, e2)
+
+    def test_pin_survives_intermediate_boot_and_yields_when_all_live(self):
+        e1 = entry([["x", "y"]], "A", 10)
+        b = entry([["q"]], "B", 100)                   # загрузка B с другой сессией
+        self.assertIs(choose([e1, b], set(), "C", {}, pin=self.pin(e1)).entry, e1)
+        self.assertIs(choose([e1, b], {"x", "y"}, "C", {}, pin=self.pin(e1)).entry, b)
+
+
 class StoreTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -147,8 +179,25 @@ class StoreTest(unittest.TestCase):
         removed = self.store.prune(now=10_000_000, keep_days=1, keep_min=5, keep_boots=5)
         ids = [e.key for e in self.store.entries()]
         self.assertGreater(removed, 0)
-        self.assertIn([[["claude", "x39"]]], ids)   # последнее состояние загрузки A осталось
-        self.assertIn([[["claude", "y"]]], ids)
+        self.assertIn([[[["claude", "x39"]]]], ids)   # последнее состояние загрузки A осталось
+        self.assertIn([[[["claude", "y"]]]], ids)
+
+
+class PinStorageTest(StoreTest.__mro__[0] if False else unittest.TestCase):
+    def test_pin_roundtrip_and_prune_keeps_pinned_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(Paths(root / "claude", root / "state", root / "config"))
+            first, _ = store.record(snap([["p"]], "A", 1000))
+            store.pin(first, "A", now=1001)
+            for i in range(40):
+                store.record(snap([[f"x{i}"]], "A", 2000 + i))
+            store.prune(now=10_000_000, keep_days=1, keep_min=5, keep_boots=5)
+            self.assertIn(first.id, [e.id for e in store.entries()])
+            pin = store.pinned()
+            self.assertEqual((pin.entry.id, pin.at, pin.boot_id), (first.id, 1001, "A"))
+            self.assertTrue(store.unpin("тест"))
+            self.assertIsNone(store.pinned())
 
 
 if __name__ == "__main__":

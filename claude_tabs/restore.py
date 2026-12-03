@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from .common import LOG, Paths, atomic_write_json, atomic_write_text, short_path
+from .layout import leaves, prune
 from .procfs import ProcFS, live_sessions
 
 PLAN_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
@@ -30,43 +31,131 @@ def manual_command(tab: dict) -> str:
     return f"cd -- {shlex.quote(tab['cwd'])} && " + " ".join(shlex.quote(p) for p in parts)
 
 
-def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool = False) -> dict:
-    """Что именно откроем. Уже работающие сессии и повторы пропускаются;
-    окна, где не осталось ни одной сессии Claude, не открываются (если не
-    попросили --all-windows)."""
+def window_alive(w: dict, alive: set) -> bool:
+    """Открыто ли сейчас окно снимка: та же служба Konsole, тот же путь окна и
+    (если записано) то же время старта процесса Konsole — номер процесса мог
+    достаться новому Konsole."""
+    for service, window, start in alive:
+        if service == w.get("service") and window == w.get("window"):
+            if w.get("konsole_start") is None or start is None or str(start) == str(w["konsole_start"]):
+                return True
+    return False
+
+
+def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool = False, *,
+               current_boot: str | None = None, alive_windows: set | None = None,
+               skip_shells: bool = False, extra: list[dict] | None = None) -> dict:
+    """Что именно откроем.
+
+    Уже работающие сессии и повторы пропускаются. Оболочки не открываются, если
+    исходное окно ещё открыто (снимок этой загрузки) или если этот снимок уже
+    восстанавливали (повтор после частичного сбоя) — иначе они задвоились бы.
+    Окна, где не осталось ни одной сессии Claude, не открываются (если не
+    попросили --all-windows). Деление экрана переносится из снимка: из дерева
+    удаляются пропущенные панели. extra — сессии, открытые после закрепления:
+    они добавляются отдельными вкладками в последнее окно."""
     snap = entry.snapshot
+    alive_windows = alive_windows or set()
     seen: set[str] = set()
     windows, skipped = [], []
     k = 0
+
+    def claude_pane(t: dict) -> dict | None:
+        nonlocal k
+        sid = t["session_id"]
+        if sid in live_ids:
+            skipped.append({**t, "reason": "уже открыта"})
+            return None
+        if sid in seen:
+            skipped.append({**t, "reason": "повтор в снимке"})
+            return None
+        seen.add(sid)
+        pane = {"kind": "claude", "session_id": sid, "cwd": t["cwd"], "flags": list(t.get("flags", [])),
+                "name": t.get("name"), "title": t.get("title", ""), "status": t.get("status"),
+                "title_format": t.get("title_format"),
+                "profile": t.get("profile", ""), "delay": round(k * delay, 2)}
+        k += 1
+        return pane
+
     for wi, w in enumerate(snap.get("windows", [])):
-        tabs: list[dict] = []
-        current_new = 0
-        has_claude = False
+        alive = entry.boot_id == current_boot and window_alive(w, alive_windows)
+        drop_shells = skip_shells or alive
+        panes: list[dict] = []
+        index_of: dict[int, int] = {}   # номер панели в снимке → номер в плане
+        current_new, pending = None, False
+        shells_dropped = 0
         for ti, t in enumerate(w["tabs"]):
             if ti == w.get("current_index", 0):
-                current_new = len(tabs)
+                pending = True
             if t["kind"] == "claude":
-                sid = t["session_id"]
-                if sid in live_ids:
-                    skipped.append({**t, "reason": "уже открыта"})
-                    continue
-                if sid in seen:
-                    skipped.append({**t, "reason": "повтор в снимке"})
-                    continue
-                seen.add(sid)
-                tabs.append({"kind": "claude", "session_id": sid, "cwd": t["cwd"], "flags": list(t.get("flags", [])),
-                             "name": t.get("name"), "title": t.get("title", ""), "status": t.get("status"),
-                             "profile": t.get("profile", ""), "delay": round(k * delay, 2)})
-                k += 1
-                has_claude = True
+                pane = claude_pane(t)
+            elif drop_shells:
+                pane, shells_dropped = None, shells_dropped + 1
             else:
-                tabs.append({"kind": "shell", "cwd": t["cwd"], "profile": t.get("profile", ""),
-                             "title": t.get("title", ""), "foreground": t.get("foreground", "")})
-        if not tabs or (not has_claude and not all_windows):
+                pane = {"kind": "shell", "cwd": t["cwd"], "profile": t.get("profile", ""),
+                        "title": t.get("title", ""), "title_format": t.get("title_format"),
+                        "foreground": t.get("foreground", "")}
+            if pane is None:
+                continue
+            index_of[ti] = len(panes)
+            panes.append(pane)
+            if pending and current_new is None:
+                current_new = index_of[ti]
+        if not panes or (not any(p["kind"] == "claude" for p in panes) and not all_windows):
             continue
-        windows.append({"source_window": wi, "current_index": min(current_new, len(tabs) - 1), "tabs": tabs})
+        windows.append({"source_window": wi, "current_index": current_new if current_new is not None else len(panes) - 1,
+                        "tabs": panes, "layout": _plan_layout(w, index_of), "shells_dropped": shells_dropped,
+                        "shells_reason": "окно ещё открыто" if alive else ("уже открывались" if skip_shells else None)})
+
+    extra_panes = [p for p in (claude_pane(t) for t in (extra or []) if t.get("kind") == "claude") if p]
+    if extra_panes:
+        if not windows:
+            windows.append({"source_window": None, "current_index": 0, "tabs": [], "layout": [],
+                            "shells_dropped": 0, "shells_reason": None})
+        w = windows[-1]
+        for p in extra_panes:
+            p["after_pin"] = True
+            w["layout"].append(len(w["tabs"]))
+            w["tabs"].append(p)
     return {"id": new_plan_id(), "created": time.time(), "source": entry.id,
             "windows": windows, "skipped": skipped, "outside": snap.get("outside", [])}
+
+
+def _plan_layout(w: dict, index_of: dict[int, int]) -> list:
+    """Вкладки окна плана: дерево деления с листьями — номерами панелей плана.
+
+    Вторая сессия под той же панелью (extra) открывается отдельной вкладкой
+    сразу после вкладки своей панели — даже если сама вкладка выпала целиком.
+    Панели, которых нет в дереве (снимок без деления), — каждая своей вкладкой."""
+    src = w.get("layout")
+    if not src:
+        return [index_of[ti] for ti in sorted(index_of)]
+    primary, extras = {}, {}
+    for ti, t in enumerate(w["tabs"]):
+        key = t.get("konsole_session")
+        if not t.get("extra") and key not in primary:
+            primary[key] = ti
+        else:
+            extras.setdefault(key, []).append(ti)
+    trees, used = [], set()
+    for tree in src:
+        mapping = {}
+        for key in leaves(tree):
+            ti = primary.get(key)
+            if ti is not None:
+                used.add(ti)
+                if ti in index_of:
+                    mapping[key] = index_of[ti]
+        pruned = prune(tree, mapping)
+        if pruned is not None:
+            trees.append(pruned)
+        for key in leaves(tree):
+            for ti in extras.get(key, []):
+                used.add(ti)
+                if ti in index_of:
+                    trees.append(index_of[ti])
+    trees += [index_of[ti] for ti in sorted(index_of) if ti not in used]
+    return trees
 
 
 def plan_claude_tabs(plan: dict) -> list[dict]:
@@ -83,8 +172,41 @@ def tab_helper_path() -> Path:
     return Path(__file__).resolve().parent.parent / "bin" / "claude-tabs-tab"
 
 
+def apply_titles(bus, service: str, plan_window: dict, pane_sessions: dict) -> int:
+    """Вернуть вкладкам заголовки, заданные вручную или самой сессией
+    (например, «Общий куратор · проект-29»). Формат выставляется, только если
+    он отличается от того, что новая вкладка получила из профиля; трогаются
+    только сессии нового окна. Возвращает, сколько форматов выставлено."""
+    n = 0
+    for i, pane in enumerate(plan_window["tabs"]):
+        formats, session = pane.get("title_format"), pane_sessions.get(i)
+        if not formats or not session:
+            continue
+        try:
+            current = bus.title_formats(service, session) or []
+            for ctx, fmt in enumerate(formats[:2]):
+                if fmt and (ctx >= len(current) or current[ctx] != fmt):
+                    bus.set_title_format(service, session, ctx, fmt)
+                    n += 1
+        except Exception as exc:  # noqa: BLE001 — заголовок не стоит сорванного восстановления
+            LOG.info("заголовок панели %s не восстановлен: %s", i + 1, exc)
+    return n
+
+
+def window_lines(w: dict, use_slots: bool) -> list[tuple[str, int]]:
+    """Вкладки, которые откроет Konsole, по порядку: ("pane", номер панели) или
+    ("slot", номер вкладки плана) — заготовка перед панелями поделённой вкладки."""
+    lines: list[tuple[str, int]] = []
+    for ti, tree in enumerate(w.get("layout") if w.get("layout") is not None else range(len(w["tabs"]))):
+        if isinstance(tree, dict) and use_slots:
+            lines.append(("slot", ti))
+        lines += [("pane", i) for i in leaves(tree)]
+    return lines
+
+
 def konsole_command(helper: Path, plan_id: str, wi: int, tabs: list[dict],
-                    tabs_file: Path) -> tuple[list[str], str | None]:
+                    tabs_file: Path, lines: list[tuple[str, int]] | None = None,
+                    slot: Path | None = None) -> tuple[list[str], str | None]:
     """Командная строка Konsole для одного окна и содержимое файла вкладок.
 
     Konsole создаёт вкладки из файла (--tabs-from-file) и ещё одну, «свою»,
@@ -95,26 +217,36 @@ def konsole_command(helper: Path, plan_id: str, wi: int, tabs: list[dict],
     helper_s = str(helper)
     if not SAFE_TOKEN_RE.fullmatch(helper_s) or not PLAN_ID_RE.fullmatch(plan_id):
         raise ValueError(f"путь помощника не должен содержать пробелов и «;»: {helper_s}")
+    lines = lines if lines is not None else [("pane", i) for i in range(len(tabs))]
+    if not lines or lines[-1][0] != "pane":
+        raise ValueError("последней вкладкой окна должна быть панель плана")
+    if any(kind == "slot" for kind, _ in lines) and (slot is None or not SAFE_TOKEN_RE.fullmatch(str(slot))):
+        raise ValueError(f"путь заготовки не должен содержать пробелов и «;»: {slot}")
     argv = ["konsole", "--separate"]
     content = None
-    if len(tabs) > 1:
-        lines = []
-        for ti, t in enumerate(tabs[:-1]):
+    if len(lines) > 1:
+        out = []
+        for kind, i in lines[:-1]:
+            if kind == "slot":
+                out.append(f"command: {slot}")
+                continue
+            t = tabs[i]
             parts = []
             if _safe_value(t.get("profile")):
                 parts.append(f"profile: {t['profile']}")
             if _safe_value(t.get("cwd")):
                 parts.append(f"workdir: {t['cwd']}")
-            parts.append(f"command: {helper_s} {plan_id} w{wi}t{ti}")
-            lines.append(";; ".join(parts))
-        content = "\n".join(lines) + "\n"
+            parts.append(f"command: {helper_s} {plan_id} w{wi}t{i}")
+            out.append(";; ".join(parts))
+        content = "\n".join(out) + "\n"
         argv += ["--tabs-from-file", str(tabs_file)]
-    last = tabs[-1]
+    li = lines[-1][1]
+    last = tabs[li]
     if _safe_value(last.get("profile")):
         argv += ["--profile", last["profile"]]
     if last.get("cwd") and os.path.isdir(last["cwd"]):
         argv += ["--workdir", last["cwd"]]
-    argv += ["-e", helper_s, plan_id, f"w{wi}t{len(tabs) - 1}"]
+    argv += ["-e", helper_s, plan_id, f"w{wi}t{li}"]
     return argv, content
 
 
@@ -125,19 +257,28 @@ def save_plan(paths: Paths, plan: dict) -> Path:
 
 
 def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen,
-           use_scope: bool | None = None) -> list[dict]:
-    """Открыть окна Konsole по плану. Возвращает сведения о запущенных окнах."""
+           use_scope: bool | None = None, proc: ProcFS | None = None) -> list[dict]:
+    """Открыть окна Konsole по плану и собрать в них деление экрана.
+    Возвращает сведения о каждом окне: служба Konsole, какая сессия Konsole
+    досталась каждой панели плана, удалось ли собрать деление."""
     import shutil
+    from .assemble import AssemblyError, WindowBuilder, kill_slots, slot_helper_path
+    from .konsole import DBusError
+    from .layout import LayoutError
     if use_scope is None:
         use_scope = shutil.which("systemd-run") is not None
+    proc = proc or ProcFS()
     helper = tab_helper_path()
     save_plan(paths, plan)
     launched = []
     log_fh = open(paths.state_dir / "konsole-launch.log", "a", encoding="utf-8")
     try:
         for wi, w in enumerate(plan["windows"]):
+            split = any(isinstance(t, dict) for t in w.get("layout", []))
+            use_slots = bus is not None and split
+            lines = window_lines(w, use_slots)
             tabs_file = paths.launch_dir / f"{plan['id']}-w{wi}.tabs"
-            argv, content = konsole_command(helper, plan["id"], wi, w["tabs"], tabs_file)
+            argv, content = konsole_command(helper, plan["id"], wi, w["tabs"], tabs_file, lines, slot_helper_path())
             if content is not None:
                 atomic_write_text(tabs_file, content)
                 LOG.debug("файл вкладок %s:\n%s", tabs_file, content)
@@ -148,35 +289,45 @@ def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen
                 argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
                         f"--unit=claude-tabs-{plan['id']}-w{wi}", *argv]
             LOG.info("запускаю окно %s: %s", wi + 1, " ".join(shlex.quote(a) for a in argv))
-            proc = popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
-                         stdout=log_fh, stderr=log_fh, env=os.environ.copy())
-            info = {"window": wi, "pid": proc.pid, "service": None}
-            found = bus.wait_for_window(proc.pid) if bus else None
+            child = popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                          stdout=log_fh, stderr=log_fh, env=os.environ.copy())
+            info = {"window": wi, "pid": child.pid, "service": None, "pane_sessions": None,
+                    "layout_ok": not split, "problems": [] if bus is not None or not split
+                    else ["D-Bus недоступен: деление экрана не собрано, панели открыты отдельными вкладками"]}
+            found = bus.wait_for_window(child.pid) if bus else None
             if found:
                 service, window = found
                 info["service"] = service
-                want = len(w["tabs"])
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 15
                 sessions: list[str] = []
                 while time.monotonic() < deadline:
                     try:
                         sessions = bus.session_list(service, window)
                     except Exception:  # noqa: BLE001 — окно ещё поднимается
                         sessions = []
-                    if len(sessions) >= want:
+                    if len(sessions) >= len(lines):
                         break
                     time.sleep(0.2)
-                idx = w.get("current_index", 0)
-                if len(sessions) == want and 0 <= idx < want:
+                try:
+                    info.update(WindowBuilder(bus, service, window, proc, child.pid).build(w, lines))
+                except (AssemblyError, DBusError, LayoutError) as exc:
+                    LOG.warning("окно %s: панели не сопоставлены, деление не собрано: %s", wi + 1, exc)
+                    info["problems"].append(str(exc))
+                    info["layout_ok"] = not split
+                    if use_slots:
+                        kill_slots(proc, child.pid)
+                if info.get("pane_sessions"):
+                    apply_titles(bus, service, w, info["pane_sessions"])
+                cur = (info.get("pane_sessions") or {}).get(w.get("current_index", 0))
+                if cur:
                     try:
-                        bus.set_current_session(service, window, sessions[idx])
+                        bus.set_current_session(service, window, cur)
                     except Exception as exc:  # noqa: BLE001
-                        LOG.warning("не удалось выбрать текущую вкладку: %s", exc)
-                elif len(sessions) != want:
-                    LOG.warning("окно %s: ожидалось вкладок %s, открылось %s", wi + 1, want, len(sessions))
-            else:
-                LOG.warning("окно %s: Konsole (процесс %s) не ответил по D-Bus", wi + 1, proc.pid)
-            print(f"  окно {wi + 1}: открыто вкладок {len(w['tabs'])}", file=out)
+                        LOG.warning("не удалось выбрать текущую панель: %s", exc)
+            elif bus:
+                LOG.warning("окно %s: Konsole (процесс %s) не ответил по D-Bus", wi + 1, child.pid)
+            n_tabs = len(w.get("layout") or w["tabs"])
+            print(f"  окно {wi + 1}: вкладок {n_tabs}, панелей {len(w['tabs'])}", file=out)
             launched.append(info)
     finally:
         log_fh.close()
@@ -209,14 +360,19 @@ def verify(paths: Paths, plan: dict, proc: ProcFS, timeout: float | None = None,
 
 def settle_check(paths: Paths, plan: dict, launched: list[dict], bus, proc: ProcFS,
                  wait: float = 2.0, sleep=time.sleep) -> list[dict] | None:
-    """Через пару секунд после запуска убедиться, что каждая сессия живёт
-    именно во вкладке нового окна. Возвращает вкладки плана, которые не
-    закрепились (например, оболочка вкладки завершилась и сессия осталась без
-    терминала), или None, если проверить не удалось (тогда успехом это не считается). Такое наблюдалось один раз из многих прогонов; причина не
-    установлена, поэтому проверка обязательна, а не «на всякий случай»."""
+    """Через пару секунд после запуска убедиться, что каждая сессия Claude
+    живёт именно в своей панели: панель плана → сессия Konsole, назначенная ей
+    при открытии окна → Claude с нужным идентификатором. Проверка взаимно
+    однозначная, а не «сессия где-то в новых окнах»: так видно и сессию,
+    оставшуюся без терминала (такое однажды наблюдалось, причина не
+    установлена), и перепутанные панели. Возвращает панели плана, которые не
+    закрепились, или None, если проверить нельзя (тогда успехом это не считается)."""
     from .snapshot import observe  # локальный импорт: snapshot зависит от konsole
     if bus is None:
-        return []
+        return None
+    for w_info in launched:
+        if not w_info.get("service") or w_info.get("pane_sessions") is None:
+            return None
     snap = None
     for attempt in range(3):
         sleep(wait)
@@ -227,12 +383,23 @@ def settle_check(paths: Paths, plan: dict, launched: list[dict], bus, proc: Proc
             LOG.warning("итоговая проверка, попытка %s: %s", attempt + 1, exc)
     if snap is None:
         return None
-    services = {w["service"] for w in launched if w.get("service")}
-    attached = {t["session_id"] for w in snap["windows"] if w["service"] in services
-                for t in w["tabs"] if t["kind"] == "claude"}
-    missing = [t for t in plan_claude_tabs(plan) if t["session_id"] not in attached]
-    for t in missing:
-        LOG.warning("сессия %s не закрепилась во вкладке нового окна", t["session_id"])
+    by_window = {w_info["window"]: w_info for w_info in launched}
+    missing = []
+    for wi, w in enumerate(plan["windows"]):
+        info = by_window.get(wi)
+        found = {}
+        for sw in snap["windows"]:
+            if info and sw["service"] == info["service"]:
+                for t in sw["tabs"]:
+                    if not t.get("extra"):
+                        found.setdefault(t.get("konsole_session"), t)
+        for i, t in enumerate(w["tabs"]):
+            if t["kind"] != "claude":
+                continue
+            got = found.get((info or {}).get("pane_sessions", {}).get(i))
+            if not got or got["kind"] != "claude" or got.get("session_id") != t["session_id"]:
+                LOG.warning("сессия %s не закрепилась в своей панели нового окна", t["session_id"])
+                missing.append(t)
     return missing
 
 

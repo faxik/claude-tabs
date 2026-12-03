@@ -64,7 +64,7 @@ class MappingTest(unittest.TestCase):
         self.fs.process(203, 202, ["claude"])
         self.fs.session(203, "inner")
         snap = self.snap([{"service": "k", "window": "/Windows/1", "current": "1", "tabs": [tab("1", 200)]}])
-        self.assertEqual(composition(snap), [[["claude", "outer"]]])
+        self.assertEqual(composition(snap), [[[["claude", "outer"]]]])  # окна → вкладки → панели
         self.assertEqual(snap["outside"], [])
 
     def test_two_sessions_in_one_tab_foreground_first_other_kept(self):
@@ -99,6 +99,59 @@ class MappingTest(unittest.TestCase):
         self.assertEqual(w["tabs"][0]["kind"], "shell")
         self.assertEqual(w["tabs"][0]["cwd"], "/a")
         self.assertEqual(w["tabs"][0]["foreground"], "vim notes.md")
+
+
+class ReadWindowTest(unittest.TestCase):
+    """Опрос окна с делением: дерево читается до и после списка сессий."""
+
+    class Bus:
+        def __init__(self, hierarchies, sessions):
+            self.h = list(hierarchies)
+            self.sessions = sessions
+
+        def view_hierarchy(self, service, window):
+            return self.h.pop(0) if len(self.h) > 1 else self.h[0]
+
+        def session_list(self, service, window):
+            return self.sessions
+
+        def current_session(self, service, window):
+            return self.sessions[0]
+
+        def session_info(self, service, s):
+            return {"konsole_session": s, "shell_pid": 1, "fg_pid": 1, "profile": "P", "title": "t"}
+
+        def split_proportions(self, service, window, sid):
+            return [25.0, 75.0]
+
+    def test_panes_in_visual_order_with_layout(self):
+        from claude_tabs.snapshot import read_window
+        bus = self.Bus([["(0)[14|11]", "(1)[12]"]], ["3", "5", "4"])
+        w = read_window(bus, "k", "/Windows/1")
+        self.assertEqual([t["konsole_session"] for t in w["tabs"]], ["5", "3", "4"])
+        self.assertEqual(w["layout"], [{"o": "h", "sizes": [25, 75], "c": ["5", "3"]}, "4"])
+        self.assertTrue(w["layout_exact"])
+
+    def test_window_changing_during_read_is_retried_then_refused(self):
+        from claude_tabs.konsole import DBusError
+        from claude_tabs.snapshot import read_window
+        ok = self.Bus([["(0)[1]"], ["(0)[1|2]"], ["(0)[1|2]"], ["(0)[1|2]"]], ["1", "2"])
+        self.assertEqual(len(read_window(ok, "k", "/Windows/1")["tabs"]), 2)   # со второй попытки
+        bad = self.Bus([["(0)[1]"], ["(0)[1|2]"], ["(0)[2]"], ["(0)[1|2]"], ["(0)[1|2]"]], ["1", "2"])
+        with self.assertRaises(DBusError):
+            read_window(bad, "k", "/Windows/1")
+
+
+class CompositionTest(unittest.TestCase):
+    def test_moving_a_pane_between_tabs_is_a_new_composition(self):
+        from claude_tabs.snapshot import window_tabs
+        tabs = [{"kind": "claude", "session_id": s, "konsole_session": k} for s, k in (("a", "1"), ("b", "2"))]
+        split = {"windows": [{"tabs": tabs, "layout": [{"o": "h", "sizes": None, "c": ["1", "2"]}]}]}
+        apart = {"windows": [{"tabs": tabs, "layout": ["1", "2"]}]}
+        self.assertNotEqual(composition(split), composition(apart))
+        self.assertEqual([len(g) for g in window_tabs(split["windows"][0])], [2])
+        old = {"windows": [{"tabs": tabs}]}      # снимок до версии 2: каждая панель — вкладка
+        self.assertEqual(composition(old), composition(apart))
 
 
 if __name__ == "__main__":

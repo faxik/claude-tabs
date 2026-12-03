@@ -15,7 +15,8 @@ from .konsole import DBusError, KonsoleBus
 from .procfs import ProcFS, live_sessions
 from .restore import (build_plan, launch, manual_command, plan_claude_tabs, run_tab, settle_check,
                       tab_dir, verify)
-from .snapshot import observe
+from .layout import leaves
+from .snapshot import claude_tabs, observe, window_tabs
 from .store import Store, choose, is_resolved, restorable
 
 STATUS_RU = {"busy": "была занята работой", "idle": "ждала ввода", "waiting": "ждала ответа"}
@@ -67,7 +68,10 @@ def cmd_save(args, paths: Paths) -> int:
         entry, created = store.record(snap)
         n_claude = len(entry.claude_tabs())
         msg = (f"снимок {entry.id}: окон {entry.window_count()}, вкладок {entry.tab_count()}, "
-               f"сессий Claude {n_claude}, вне Konsole {len(snap['outside'])}")
+               f"панелей {entry.pane_count()}, сессий Claude {n_claude}, вне Konsole {len(snap['outside'])}")
+        pin = store.pinned()
+        if pin and pin.boot_id != snap["boot_id"] and not restorable(pin.entry, _live_ids(paths, proc)):
+            store.unpin(f"после перезагрузки все сессии закреплённого снимка {pin.entry.id} снова работают")
         if created:
             LOG.info("новый состав — %s", msg)
         else:
@@ -94,25 +98,51 @@ def cmd_probe(args, paths: Paths) -> int:
     return 0
 
 
+def _pane_lines(t: dict, live: set[str], commands: bool) -> list[str]:
+    if t["kind"] == "claude":
+        state = "сейчас открыта" if t["session_id"] in live else "не открыта"
+        label = t.get("title") or t.get("name") or ""
+        flags = (" " + " ".join(t.get("flags", []))) if t.get("flags") else ""
+        extra = " (вторая сессия той же панели)" if t.get("extra") else ""
+        lines = [f"Claude «{label}»{extra} — {short_path(t['cwd'])}; {_status(t)}; {state}",
+                 f"    сессия {t['session_id']}{flags}"]
+        if commands:
+            lines.append(f"    вручную: {manual_command(t)}")
+        return lines
+    fg = f"; на переднем плане было: {t['foreground']}" if t.get("foreground") else ""
+    return [f"оболочка — {short_path(t['cwd'])}{fg}"]
+
+
+def _print_group(num: int, panes: list, describe, current=None) -> None:
+    """Вкладка: одна панель — одной строкой, несколько — заголовок и панели под ним."""
+    if len(panes) == 1:
+        lines = describe(panes[0])
+        mark = " (текущая)" if panes[0] is current else ""
+        print(f"  {num:>2}. {lines[0]}{mark}")
+        for extra in lines[1:]:
+            print(f"      {extra}")
+        return
+    print(f"  {num:>2}. вкладка, поделённая на {plural(len(panes), 'панель', 'панели', 'панелей')}:")
+    for p in panes:
+        lines = describe(p)
+        mark = " (текущая)" if p is current else ""
+        print(f"      – {lines[0]}{mark}")
+        for extra in lines[1:]:
+            print(f"        {extra}")
+
+
 def _print_snapshot(snap: dict, live: set[str], header: str, commands: bool = False) -> None:
     print(header)
     for wi, w in enumerate(snap.get("windows", [])):
         if not w["tabs"]:
             continue
-        print(f"\nОкно {wi + 1} — текущая вкладка {w.get('current_index', 0) + 1}:")
-        for ti, t in enumerate(w["tabs"]):
-            if t["kind"] == "claude":
-                state = "сейчас открыта" if t["session_id"] in live else "не открыта"
-                label = t.get("title") or t.get("name") or ""
-                flags = (" " + " ".join(t.get("flags", []))) if t.get("flags") else ""
-                extra = " (вторая сессия той же вкладки)" if t.get("extra") else ""
-                print(f"  {ti + 1:>2}. Claude «{label}»{extra} — {short_path(t['cwd'])}; {_status(t)}; {state}")
-                print(f"      сессия {t['session_id']}{flags}")
-                if commands:
-                    print(f"      вручную: {manual_command(t)}")
-            else:
-                fg = f"; на переднем плане было: {t['foreground']}" if t.get("foreground") else ""
-                print(f"  {ti + 1:>2}. оболочка — {short_path(t['cwd'])}{fg}")
+        cur_i = w.get("current_index", 0)
+        current = w["tabs"][cur_i] if 0 <= cur_i < len(w["tabs"]) else None
+        groups = window_tabs(w)
+        split = "" if w.get("layout") else " (деление экрана в этом снимке не записано)"
+        print(f"\nОкно {wi + 1}: {plural(len(groups), 'вкладка', 'вкладки', 'вкладок')}{split}")
+        for gi, g in enumerate(groups):
+            _print_group(gi + 1, g, lambda t: _pane_lines(t, live, commands), current)
     outside = snap.get("outside", [])
     if outside:
         print("\nВне вкладок Konsole (сами не открываются):")
@@ -138,22 +168,25 @@ def cmd_list(args, paths: Paths) -> int:
     live = _live_ids(paths, proc)
     boot = proc.boot_id()
     resolved = store.resolved()
-    choice = choose(entries, live, boot, set(resolved))
+    choice = choose(entries, live, boot, resolved, pin=store.pinned())
     boot_names: dict[str, str] = {}
     boots = list(dict.fromkeys(e.boot_id for e in entries))
     for i, b in enumerate(reversed(boots)):
         boot_names[b] = "текущая" if b == boot else (f"−{i}" if b != boot else "")
     print("Снимки (новые внизу). «Загрузка»: текущая, −1 — предыдущая, −2 — до неё и так далее.\n")
-    print(f"  {'номер':<17} {'когда наблюдался':<36} {'загрузка':<9} {'окон':>4} {'вкладок':>7} {'Claude':>6} {'не открыто':>10}")
+    print(f"  {'номер':<17} {'когда наблюдался':<36} {'загрузка':<9} {'окон':>4} {'вкладок':>7} {'панелей':>7} {'Claude':>6} {'не открыто':>10}")
+    pin = store.pinned()
     for e in entries[-args.limit:]:
         mark = []
         if choice.entry and e.id == choice.entry.id:
             mark.append("← предлагается по умолчанию")
+        if pin and e.id == pin.entry.id:
+            mark.append(f"закреплён вами {fmt_time(pin.at)}")
         if is_resolved(e, resolved):
             mark.append("уже восстановлен" if resolved[e.id].get("how") == "restored" else "отклонён")
         span = f"{fmt_time(e.first_seen)} – {fmt_time(e.last_seen)}"
         print(f"  {e.id:<17} {span:<36} {boot_names.get(e.boot_id, '?'):<9} {e.window_count():>4} "
-              f"{e.tab_count():>7} {len(e.claude_tabs()):>6} {len(restorable(e, live)):>10}  {'; '.join(mark)}")
+              f"{e.tab_count():>7} {e.pane_count():>7} {len(e.claude_tabs()):>6} {len(restorable(e, live)):>10}  {'; '.join(mark)}")
     print("\nПодробно: claude-tabs show <номер>. Восстановить: claude-tabs restore <номер>.")
     return 0
 
@@ -166,7 +199,7 @@ def _resolve_entry(args_id: str | None, paths: Paths, proc: ProcFS, store: Store
             print(f"Снимка {args_id} нет. Список: claude-tabs list", file=sys.stderr)
             return None, live, None
         return e, live, None
-    choice = choose(store.entries(), live, proc.boot_id(), store.resolved())
+    choice = choose(store.entries(), live, proc.boot_id(), store.resolved(), pin=store.pinned())
     return choice.entry, live, choice
 
 
@@ -189,17 +222,25 @@ def cmd_show(args, paths: Paths) -> int:
     return 0
 
 
+def _plan_pane(t: dict) -> list[str]:
+    if t["kind"] == "claude":
+        label = t.get("title") or t.get("name") or t["session_id"]
+        busy = " — в момент снимка была занята работой, задачу прервало" if t.get("status") == "busy" else ""
+        late = " (открыта после закрепления)" if t.get("after_pin") else ""
+        return [f"Claude «{label}» — {short_path(t['cwd'])}{late}{busy}"]
+    return [f"оболочка — {short_path(t['cwd'])}"]
+
+
 def _print_plan(plan: dict) -> None:
     for wi, w in enumerate(plan["windows"]):
-        print(f"\nОкно {wi + 1}:")
-        for ti, t in enumerate(w["tabs"]):
-            cur = " (будет текущей)" if ti == w["current_index"] else ""
-            if t["kind"] == "claude":
-                label = t.get("title") or t.get("name") or t["session_id"]
-                busy = " — в момент снимка была занята работой, задачу прервало" if t.get("status") == "busy" else ""
-                print(f"  {ti + 1:>2}. Claude «{label}» — {short_path(t['cwd'])}{busy}{cur}")
-            else:
-                print(f"  {ti + 1:>2}. оболочка — {short_path(t['cwd'])}{cur}")
+        layout = w.get("layout") if w.get("layout") is not None else list(range(len(w["tabs"])))
+        cur_i = w.get("current_index", 0)
+        current = w["tabs"][cur_i] if 0 <= cur_i < len(w["tabs"]) else None
+        print(f"\nОкно {wi + 1}: {plural(len(layout), 'вкладка', 'вкладки', 'вкладок')}")
+        for k, tree in enumerate(layout):
+            _print_group(k + 1, [w["tabs"][i] for i in leaves(tree)], _plan_pane, current)
+        if w.get("shells_dropped"):
+            print(f"  оболочки ({w['shells_dropped']}) не открываю: {w['shells_reason']}")
     if plan["skipped"]:
         print("\nПропускаю:")
         for t in plan["skipped"]:
@@ -208,8 +249,21 @@ def _print_plan(plan: dict) -> None:
         print("\nВне Konsole были ещё сессии; они не открываются сами (см. claude-tabs show).")
 
 
+def _alive_windows(bus, proc: ProcFS) -> set:
+    """Окна Konsole, открытые сейчас: (служба, окно, время старта процесса Konsole)."""
+    alive = set()
+    for service in bus.services():
+        try:
+            st = proc.stat(int(service.rsplit("-", 1)[1]))
+        except ValueError:
+            st = None
+        for window in bus.windows(service):
+            alive.add((service, window, st.start if st else None))
+    return alive
+
+
 def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool, delay: float,
-               from_prompt: bool = False) -> int:
+               from_prompt: bool = False, choice=None) -> int:
     proc = ProcFS()
     store = Store(paths)
     lock = FileLock(paths.restore_lock)
@@ -218,10 +272,23 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
         return 1
     try:
         live = _live_ids(paths, proc)  # перепроверка уже под блокировкой
-        plan = build_plan(entry, live, delay=delay, all_windows=all_windows)
+        boot = proc.boot_id()
+        pinned = choice is not None and choice.source == "pinned" and choice.entry is entry
+        alive: set = set()
+        if entry.boot_id == boot:
+            # Снимок этой же загрузки (упала Konsole, вышли из сеанса без
+            # перезагрузки): оболочки окон, которые ещё открыты, не дублируем.
+            try:
+                alive = _alive_windows(KonsoleBus(), proc)
+            except DBusError as exc:
+                LOG.warning("не удалось узнать, какие окна Konsole открыты (%s): оболочки будут открыты все", exc)
+        plan = build_plan(entry, live, delay=delay, all_windows=all_windows, current_boot=boot,
+                          alive_windows=alive, skip_shells=entry.id in store.attempted(),
+                          extra=choice.extra if pinned else None)
         n = len(plan_claude_tabs(plan))
-        print(f"Снимок {entry.id} ({fmt_time(entry.last_seen)}): открыть {plural(n, 'сессию', 'сессии', 'сессий')} Claude "
-              f"в {plural(len(plan['windows']), 'окне', 'окнах', 'окнах')}.")
+        what = f"закреплённый вами {fmt_time(choice.pinned_at)} снимок" if pinned else "снимок"
+        print(f"{what[0].upper() + what[1:]} {entry.id} ({fmt_time(entry.last_seen)}): открыть "
+              f"{plural(n, 'сессию', 'сессии', 'сессий')} Claude в {plural(len(plan['windows']), 'окне', 'окнах', 'окнах')}.")
         _print_plan(plan)
         if not plan["windows"]:
             print("\nОткрывать нечего: все сессии из снимка уже работают.")
@@ -241,10 +308,12 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
         try:
             bus = KonsoleBus()
         except DBusError as exc:
-            LOG.warning("D-Bus недоступен (%s): окна откроются, но текущая вкладка не будет выбрана", exc)
+            LOG.warning("D-Bus недоступен (%s): окна откроются, но деление экрана не соберётся "
+                        "и текущая вкладка не будет выбрана", exc)
             bus = None
         print()
-        launched = launch(paths, plan, bus)
+        launched = launch(paths, plan, bus, proc=proc)
+        store.mark_attempted(entry.id)
         result = verify(paths, plan, proc, interactive=sys.stdout.isatty())
         failed = [t for t in plan_claude_tabs(plan) if not result.get(t["session_id"])]
         unsettled = settle_check(paths, plan, launched, bus, proc)
@@ -253,14 +322,23 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
         ok = n - len(failed)
         LOG.info("восстановление %s: запущено %s из %s", plan["id"], ok, n)
         print(f"\nЗапущено {ok} из {n}.")
+        for info in launched:
+            for problem in info.get("problems", []):
+                print(f"  окно {info['window'] + 1}: деление экрана собрано не полностью ({problem}); "
+                      f"несобранные панели открыты отдельными вкладками.")
         if not failed and unsettled is not None:
-            store.mark_resolved([entry.id], "restored")
+            done = [entry.id] + ([choice.base.id] if pinned and choice.base else [])
+            store.mark_resolved(done, "restored")
+            pin = store.pinned()
+            if pin and pin.entry.id == entry.id:
+                store.unpin(f"снимок {entry.id} восстановлен целиком")
         elif unsettled is None:
-            print("Итоговую проверку (сидит ли каждая сессия во вкладке нового окна) выполнить не удалось;\n"
-                  "снимок остаётся предложенным: claude-tabs restore откроет то, что ещё не работает.")
+            print("Итоговую проверку (сидит ли каждая сессия в своей панели нового окна) выполнить не удалось.\n"
+                  f"Снимок остаётся предложенным; открыть то, что ещё не работает: claude-tabs restore {entry.id}")
         else:
-            print("Снимок остаётся предложенным: когда причина устранена, «claude-tabs restore» откроет\n"
-                  "только то, что ещё не работает.")
+            print("Снимок остаётся предложенным. Когда причина устранена, откройте недостающее командой\n"
+                  f"  claude-tabs restore {entry.id}\n"
+                  "(откроется только то, что ещё не работает; оболочки второй раз не открываются).")
         for t in failed:
             print(f"  не запустилась «{t.get('title') or t.get('name') or t['session_id']}»; посмотрите её вкладку или вручную:\n"
                   f"    {manual_command(t)}")
@@ -285,7 +363,7 @@ def cmd_restore(args, paths: Paths) -> int:
         for e, n, label in choice.alternatives:
             print(f"  {e.id} ({label}, {fmt_time(e.last_seen)}): не открыто {n}; claude-tabs restore {e.id}")
         print()
-    return do_restore(paths, entry, args.yes, args.dry_run, args.all_windows, args.delay)
+    return do_restore(paths, entry, args.yes, args.dry_run, args.all_windows, args.delay, choice=choice)
 
 
 def cmd_prompt(args, paths: Paths) -> int:
@@ -302,7 +380,7 @@ def cmd_prompt(args, paths: Paths) -> int:
     try:
         proc = ProcFS()
         store = Store(paths)
-        choice = choose(store.entries(), _live_ids(paths, proc), proc.boot_id(), store.resolved())
+        choice = choose(store.entries(), _live_ids(paths, proc), proc.boot_id(), store.resolved(), pin=store.pinned())
         if not choice.entry:
             LOG.info("уведомление не нужно: восстанавливать нечего")
             return 0
@@ -310,9 +388,11 @@ def cmd_prompt(args, paths: Paths) -> int:
         action = ask(choice)
         if action == "restore":
             return do_restore(paths, choice.entry, yes=True, dry_run=False, all_windows=False,
-                              delay=args.delay, from_prompt=True)
+                              delay=args.delay, from_prompt=True, choice=choice)
         if action == "dismiss":
-            store.mark_resolved([choice.entry.id], "dismissed")
+            store.mark_resolved([choice.entry.id] + ([choice.base.id] if choice.base else []), "dismissed")
+            if choice.source == "pinned":
+                store.unpin("отклонено в уведомлении")
             LOG.info("снимок %s отклонён", choice.entry.id)
         return 0
     finally:
@@ -327,6 +407,10 @@ def cmd_dismiss(args, paths: Paths) -> int:
         print("Отклонять нечего.")
         return 0
     store.mark_resolved([entry.id], "dismissed")
+    pin = store.pinned()
+    if pin and pin.entry.id == entry.id:
+        store.unpin("отклонено командой dismiss")
+        print("Закрепление снято.")
     print(f"Снимок {entry.id} больше не будет предлагаться по умолчанию (восстановить его можно явно: claude-tabs restore {entry.id}).")
     return 0
 
@@ -361,18 +445,69 @@ def cmd_status(args, paths: Paths) -> int:
     if entries:
         last = entries[-1]
         print(f"Последний снимок: {last.id}, обновлён {fmt_time(last.last_seen)}; окон {last.window_count()}, "
-              f"сессий Claude {len(last.claude_tabs())}")
+              f"вкладок {last.tab_count()}, панелей {last.pane_count()}, сессий Claude {len(last.claude_tabs())}")
     else:
         print("Снимков пока нет.")
-    choice = choose(entries, _live_ids(paths, proc), proc.boot_id(), store.resolved())
+    pin = store.pinned()
+    if pin:
+        print(f"Закреплено вами {fmt_time(pin.at)}: снимок {pin.entry.id}, сессий Claude {len(pin.entry.claude_tabs())} "
+              f"(снять: claude-tabs pin --cancel)")
+    choice = choose(entries, _live_ids(paths, proc), proc.boot_id(), store.resolved(), pin=pin)
     if choice.entry:
-        print(f"По умолчанию предлагается: {choice.entry.id} — не открыто {len(choice.restorable)}")
+        what = "закреплённый снимок " if choice.source == "pinned" else ""
+        more = f", из них открытых после закрепления {len(choice.extra)}" if choice.extra else ""
+        print(f"По умолчанию предлагается {what}{choice.entry.id} — не открыто {len(choice.restorable)}{more}")
     else:
         print("Восстанавливать по умолчанию нечего.")
     print(f"Отладка: {'включена' if paths.debug_flag.exists() else 'выключена'}")
     print(f"Журнал: {paths.log_file}")
     print(f"Подробный журнал (при отладке): {paths.debug_log}")
     print(f"Снимки: {paths.history_dir}")
+    return 0
+
+
+def cmd_pin(args, paths: Paths) -> int:
+    store = Store(paths)
+    if args.cancel:
+        if store.unpin("снято командой pin --cancel"):
+            print("Закрепление снято: после перезагрузки будет предложено последнее состояние, как обычно.")
+        else:
+            print("Ничего не закреплено.")
+        return 0
+    lock = FileLock(paths.restore_lock)
+    if not lock.acquire(timeout=15):
+        print("Сейчас идёт восстановление или снимок; повторите через минуту.", file=sys.stderr)
+        return 1
+    try:
+        proc = ProcFS()
+        try:
+            snap = observe(KonsoleBus(), proc, paths.sessions_dir)
+        except DBusError as exc:
+            print(f"Не удалось опросить Konsole, ничего не закреплено: {exc}", file=sys.stderr)
+            return 2
+        if not claude_tabs(snap):
+            print("Закреплять нечего: ни в одной вкладке Konsole сейчас не работает Claude.")
+            return 1
+        entry, _created = store.record(snap)
+        old = store.pinned()
+        pin = store.pin(entry, proc.boot_id())
+    finally:
+        lock.release()
+    tabs = entry.claude_tabs()
+    LOG.info("закреплён снимок %s: сессий Claude %s", entry.id, len(tabs))
+    print(f"Закреплено {plural(len(tabs), 'сессия', 'сессии', 'сессий')} Claude: окон {entry.window_count()}, "
+          f"вкладок {entry.tab_count()}, панелей {entry.pane_count()} (снимок {entry.id}, {fmt_time(pin.at)}).")
+    if old and old.entry.id != entry.id:
+        print(f"Прежнее закрепление ({fmt_time(old.at)}) заменено этим.")
+    busy = [t for t in tabs if t.get("status") == "busy"]
+    if busy:
+        print("\nСейчас заняты работой (если перезагрузиться, не дождавшись, прервётся их текущая задача; "
+              "сама сессия восстановится):")
+        for t in busy:
+            print(f"  • «{t.get('title') or t.get('name') or t['session_id']}» — {short_path(t['cwd'])}")
+    print("\nТеперь из сессий можно выходить: после перезагрузки (или следующего входа в систему) будут предложены\n"
+          "именно эти вкладки, а также сессии, открытые уже после закрепления. Закрепление действует, пока его\n"
+          "не восстановят целиком или не отклонят; снять вручную: claude-tabs pin --cancel.")
     return 0
 
 
@@ -442,6 +577,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wait", type=float, default=0, help="подождать столько секунд перед проверкой")
     s.add_argument("--delay", type=float, default=0.8, help="пауза между запусками сессий, с")
     s.set_defaults(func=cmd_prompt)
+
+    s = sub.add_parser("pin", help="закрепить то, что открыто сейчас: после перезагрузки предложить именно это")
+    s.add_argument("--cancel", action="store_true", help="снять закрепление")
+    s.set_defaults(func=cmd_pin)
 
     s = sub.add_parser("dismiss", help="больше не предлагать снимок по умолчанию")
     s.add_argument("id", nargs="?")

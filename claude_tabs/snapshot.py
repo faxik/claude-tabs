@@ -7,10 +7,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .common import LOG
-from .konsole import KonsoleBus
+from .konsole import DBusError, KonsoleBus
+from .layout import LayoutError, leaves, normalize_percents, pair_window, parse_hierarchy, unwrap
 from .procfs import ClaudeSession, ProcFS, live_sessions, looks_like_claude
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2  # 2: деление экрана (поле layout окна), панели в наглядном порядке
 
 # Флаги запуска, которые переносятся при возобновлении. Всё остальное
 # отбрасывается: позиционные аргументы (стартовый запрос — его нельзя
@@ -169,6 +170,7 @@ def _claude_tab(cand: Candidate, tab: dict, proc: ProcFS, extra: bool) -> dict:
         "name": s.name,
         "status": s.status,
         "title": "" if extra else tab.get("title", ""),
+        "title_format": None if extra else tab.get("title_format"),
         "profile": tab.get("profile", ""),
         "flags": filter_flags(argv, s.cwd),
         "pid": s.pid,
@@ -191,6 +193,7 @@ def _shell_tab(tab: dict, proc: ProcFS) -> dict:
         "cwd_unknown": cwd is None,
         "shell_pid": tab["shell_pid"],
         "title": tab.get("title", ""),
+        "title_format": tab.get("title_format"),
         "profile": tab.get("profile", ""),
         "foreground": " ".join(fg_cmd)[:200],
         "konsole_session": tab["konsole_session"],
@@ -218,7 +221,9 @@ def build_snapshot(raw_windows: list[dict], live: list[ClaudeSession], proc: Pro
             else:
                 tabs.append(_shell_tab(t, proc))
         windows.append({"service": w["service"], "window": w["window"],
-                        "current_index": current_index, "tabs": tabs})
+                        "konsole_start": w.get("konsole_start"),
+                        "current_index": current_index, "tabs": tabs,
+                        "layout": w.get("layout"), "layout_exact": w.get("layout_exact", True)})
     return {
         "version": SNAPSHOT_VERSION,
         "taken_at": now,
@@ -229,6 +234,65 @@ def build_snapshot(raw_windows: list[dict], live: list[ClaudeSession], proc: Pro
     }
 
 
+def _hierarchy(bus: KonsoleBus, service: str, window: str) -> list[str] | None:
+    """Дерево деления окна или None, если этот Konsole его не сообщает (старше 23.08)."""
+    try:
+        return bus.view_hierarchy(service, window)
+    except DBusError as exc:
+        text = str(exc)
+        if "No such method" in text or "Cannot find" in text or "UnknownMethod" in text:
+            LOG.debug("окно %s: Konsole не сообщает дерево деления (%s) — снимок без деления", window, text)
+            return None
+        raise
+
+
+def _snapshot_tree(bus: KonsoleBus, service: str, window: str, tree):
+    """Дерево из pair_window (с номерами разделителей) → формат снимка с долями."""
+    tree = unwrap(tree)
+    if not isinstance(tree, dict):
+        return tree
+    sizes = None
+    try:
+        props = bus.split_proportions(service, window, tree["id"])
+        if len(props) == len(tree["c"]):
+            sizes = normalize_percents(props)
+    except DBusError as exc:
+        LOG.debug("пропорции разделителя %s не прочитаны: %s", tree["id"], exc)
+    return {"o": tree["o"], "sizes": sizes, "c": [_snapshot_tree(bus, service, window, c) for c in tree["c"]]}
+
+
+def read_window(bus: KonsoleBus, service: str, window: str) -> dict:
+    """Один согласованный опрос окна.
+
+    Дерево деления читается до и после списка сессий; если между вызовами окно
+    изменилось (человек перетащил панель, закрыл вкладку), опрос повторяется, а
+    при повторном расхождении поднимается ошибка и снимок не пишется: неверная
+    раскладка затёрла бы верную из прошлого наблюдения."""
+    for attempt in range(2):
+        before = _hierarchy(bus, service, window)
+        sessions = bus.session_list(service, window)
+        current = bus.current_session(service, window)
+        after = _hierarchy(bus, service, window) if before is not None else None
+        if before == after:
+            break
+        LOG.debug("окно %s менялось во время опроса (попытка %s): %s → %s", window, attempt + 1, before, after)
+    else:
+        raise DBusError(f"окно {window} службы {service} менялось во время опроса")
+    layout, exact = None, True
+    if before is not None:
+        try:
+            paired, exact = pair_window([parse_hierarchy(x) for x in before], sessions)
+        except LayoutError as exc:
+            raise DBusError(f"окно {window}: дерево деления не сошлось со списком сессий: {exc}") from exc
+        if not exact:
+            LOG.warning("окно %s: сопоставление панелей и сессий не сошлось по вкладкам; "
+                        "состав вкладок верный, расположение панелей внутри вкладки может быть неточным", window)
+        sessions = [s for t in paired for s in leaves(t)]  # наглядный порядок: вкладка за вкладкой
+        layout = [_snapshot_tree(bus, service, window, t) for t in paired]
+    return {"service": service, "window": window, "current": current, "layout": layout, "layout_exact": exact,
+            "tabs": [bus.session_info(service, s) for s in sessions]}
+
+
 def observe(bus: KonsoleBus, proc: ProcFS, sessions_dir: Path, now: float | None = None) -> dict:
     """Снять снимок с живой системы. Любая ошибка D-Bus поднимается наверх:
     неполный снимок не записывается (иначе непрочитанная вкладка выглядела бы
@@ -237,21 +301,50 @@ def observe(bus: KonsoleBus, proc: ProcFS, sessions_dir: Path, now: float | None
     live = live_sessions(sessions_dir, proc)
     raw_windows = []
     for service in bus.services():
+        try:
+            st = proc.stat(int(service.rsplit("-", 1)[1]))
+        except ValueError:
+            st = None
         for window in bus.windows(service):
-            sessions = bus.session_list(service, window)
-            current = bus.current_session(service, window)
-            tabs = [bus.session_info(service, s) for s in sessions]
-            raw_windows.append({"service": service, "window": window, "current": current, "tabs": tabs})
+            raw = read_window(bus, service, window)
+            raw["konsole_start"] = st.start if st else None
+            raw_windows.append(raw)
     return build_snapshot(raw_windows, live, proc, proc.ppid_map(), proc.boot_id(), now)
 
 
-def composition(snapshot: dict) -> list:
-    """Состав снимка: окна → вкладки по порядку → (Claude, идентификатор) или оболочка.
+def window_tabs(w: dict) -> list[list[dict]]:
+    """Панели окна снимка по вкладкам Konsole. Без сведений о делении каждая
+    панель — отдельная вкладка (так записаны снимки до версии 2)."""
+    panes = w.get("tabs", [])
+    layout = w.get("layout")
+    if not layout:
+        return [[p] for p in panes]
+    by_key: dict = {}
+    for i, p in enumerate(panes):
+        by_key.setdefault(p.get("konsole_session"), []).append(i)
+    groups, used = [], set()
+    for tree in layout:
+        g = []
+        for key in leaves(tree):
+            for i in by_key.get(key, []):
+                if i not in used:
+                    used.add(i)
+                    g.append(panes[i])
+        if g:
+            groups.append(g)
+    groups += [[p] for i, p in enumerate(panes) if i not in used]
+    return groups
 
-    Папки оболочек, заголовки, состояние и флаги в состав не входят: они
-    обновляются в последней записи истории при каждом наблюдении и не
-    плодят новых записей."""
-    return [[["claude", t["session_id"]] if t["kind"] == "claude" else ["shell"] for t in w["tabs"]]
+
+def composition(snapshot: dict) -> list:
+    """Состав снимка: окна → вкладки → панели по порядку → (Claude, идентификатор)
+    или оболочка.
+
+    Папки оболочек, заголовки, состояние, флаги и пропорции панелей в состав не
+    входят: они обновляются в последней записи истории при каждом наблюдении и
+    не плодят новых записей. Перестановка панелей по вкладкам — входит."""
+    return [[[["claude", t["session_id"]] if t["kind"] == "claude" else ["shell"] for t in g]
+             for g in window_tabs(w)]
             for w in snapshot.get("windows", [])]
 
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .common import LOG, Paths, atomic_write_json
-from .snapshot import claude_tabs, composition
+from .snapshot import claude_tabs, composition, window_tabs
 
 # Пустое состояние (ни одного окна Konsole) в конце загрузки, длившееся меньше
 # этого, считаем следом выхода из сеанса или выключения, а не решением
@@ -53,6 +53,10 @@ class Entry:
         return sum(1 for w in self.snapshot.get("windows", []) if w["tabs"])
 
     def tab_count(self) -> int:
+        """Вкладок Konsole (поделённая на панели вкладка считается одной)."""
+        return sum(len(window_tabs(w)) for w in self.snapshot.get("windows", []))
+
+    def pane_count(self) -> int:
         return sum(len(w["tabs"]) for w in self.snapshot.get("windows", []))
 
 
@@ -86,11 +90,27 @@ def last_real(boot_entries: list[Entry]) -> Entry | None:
 
 
 @dataclass
+class Pin:
+    """Снимок, который человек закрепил командой claude-tabs pin перед
+    плановой перезагрузкой. Действует, пока его не восстановили целиком, не
+    отклонили, не сняли и не заменили новым закреплением — независимо от того,
+    сколько перезагрузок прошло."""
+    entry: Entry
+    at: float
+    boot_id: str
+
+
+@dataclass
 class Choice:
     entry: Entry | None
     restorable: list[dict]
-    source: str | None  # "previous-boot" | "current-boot"
+    source: str | None  # "pinned" | "previous-boot" | "current-boot"
     alternatives: list[tuple[Entry, int, str]] = field(default_factory=list)
+    # При закреплении: сессии из обычного выбора, которых нет в закреплённом
+    # снимке (открытые уже после закрепления), и сама запись, откуда они.
+    extra: list[dict] = field(default_factory=list)
+    base: Entry | None = None
+    pinned_at: float | None = None
 
 
 def is_resolved(entry: Entry, resolved) -> bool:
@@ -114,7 +134,7 @@ def _by_boot(entries: list[Entry]) -> dict[str, list[Entry]]:
 
 
 def choose(entries: list[Entry], live_ids: set[str], current_boot: str,
-           resolved, now: float | None = None) -> Choice:
+           resolved, now: float | None = None, pin: Pin | None = None) -> Choice:
     """Какой снимок предложить по умолчанию.
 
     1. Последнее содержательное состояние самой свежей предыдущей загрузки,
@@ -124,6 +144,11 @@ def choose(entries: list[Entry], live_ids: set[str], current_boot: str,
        неработающие сессии (случай «упала сама Konsole»).
     Более старые неразобранные снимки возвращаются как подсказки, но сами по
     умолчанию не предлагаются.
+
+    Закреплённый снимок (claude-tabs pin) важнее обоих правил: человек сам
+    сказал «вот это открыть». Но сессии, открытые уже после закрепления, тоже не
+    теряются: всё, что обычный выбор предложил бы сверх закреплённого,
+    добавляется к нему (поле extra).
     """
     now = time.time() if now is None else now
     groups = _by_boot(entries)
@@ -163,6 +188,13 @@ def choose(entries: list[Entry], live_ids: set[str], current_boot: str,
                 default, source = c0, "current-boot"
             else:
                 alternatives.insert(0, (c0, n, "текущая загрузка"))
+
+    if pin is not None:
+        pinned = restorable(pin.entry, live_ids)
+        if pinned:
+            ids = {t["session_id"] for t in pinned} | {t["session_id"] for t in pin.entry.claude_tabs()}
+            extra = [t for t in (restorable(default, live_ids) if default else []) if t["session_id"] not in ids]
+            return Choice(pin.entry, pinned + extra, "pinned", alternatives, extra, default, pin.at)
 
     return Choice(default, restorable(default, live_ids) if default else [], source, alternatives)
 
@@ -228,10 +260,47 @@ class Store:
             data[eid] = {"how": how, "at": time.time()}
         atomic_write_json(self.paths.resolved_file, {"entries": data})
 
+    def pinned(self) -> Pin | None:
+        try:
+            data = json.loads(self.paths.pinned_file.read_text())
+            return Pin(Entry.from_dict(data["entry"]), float(data["at"]), str(data.get("boot_id", "unknown")))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            LOG.warning("закрепление: повреждённый файл %s не учтён: %s", self.paths.pinned_file, exc)
+            return None
+
+    def pin(self, entry: Entry, boot_id: str, now: float | None = None) -> Pin:
+        now = time.time() if now is None else now
+        atomic_write_json(self.paths.pinned_file, {"entry": entry.to_dict(), "at": now, "boot_id": boot_id})
+        return Pin(entry, now, boot_id)
+
+    def unpin(self, why: str) -> bool:
+        try:
+            self.paths.pinned_file.unlink()
+        except FileNotFoundError:
+            return False
+        LOG.info("закрепление снято: %s", why)
+        return True
+
+    def attempted(self) -> dict[str, float]:
+        try:
+            return {str(k): float(v) for k, v in json.loads(self.paths.attempts_file.read_text()).items()}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {}
+
+    def mark_attempted(self, entry_id: str) -> None:
+        data = self.attempted()
+        data[entry_id] = time.time()
+        atomic_write_json(self.paths.attempts_file, data)
+
     def prune(self, now: float | None = None, keep_days: int = 14, keep_min: int = 30, keep_boots: int = 5) -> int:
         now = time.time() if now is None else now
         entries = self.entries()
         keep = {e.id for e in entries[-keep_min:]}
+        pin = self.pinned()
+        if pin:
+            keep.add(pin.entry.id)
         keep |= {e.id for e in entries if e.last_seen >= now - keep_days * 86400}
         groups = _by_boot(entries)
         for boot in list(groups)[-keep_boots:]:

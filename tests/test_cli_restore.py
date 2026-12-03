@@ -22,7 +22,8 @@ class DoRestoreResolutionTest(unittest.TestCase):
         self.store = Store(self.paths)
         self.entry, _ = self.store.record(snap([["x", "y"]], "A", 10))
         self.saved = {n: getattr(cli, n) for n in ("launch", "verify", "settle_check", "KonsoleBus")}
-        cli.launch = lambda paths, plan, bus: [{"service": "new"}]
+        self.plans = []
+        cli.launch = lambda paths, plan, bus, **kw: self.plans.append(plan) or [{"window": 0, "service": "new", "problems": []}]
         cli.KonsoleBus = lambda: object()
 
     def tearDown(self):
@@ -30,11 +31,14 @@ class DoRestoreResolutionTest(unittest.TestCase):
             setattr(cli, n, v)
         self.tmp.cleanup()
 
-    def run_restore(self, verified, unsettled):
+    def run_restore(self, verified, unsettled, entry=None, choice=None):
         cli.verify = lambda paths, plan, proc, interactive=False: verified
         cli.settle_check = lambda paths, plan, launched, bus, proc: unsettled
-        with contextlib.redirect_stdout(io.StringIO()):
-            return cli.do_restore(self.paths, self.entry, yes=True, dry_run=False, all_windows=False, delay=0)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = cli.do_restore(self.paths, entry or self.entry, yes=True, dry_run=False, all_windows=False,
+                                  delay=0, choice=choice)
+        self.out = out.getvalue()
+        return code
 
     def test_full_success_marks_resolved(self):
         self.assertEqual(self.run_restore({"x": True, "y": True}, []), 0)
@@ -43,6 +47,31 @@ class DoRestoreResolutionTest(unittest.TestCase):
     def test_partial_failure_keeps_snapshot_offered(self):
         self.assertEqual(self.run_restore({"x": True, "y": False}, []), 3)
         self.assertNotIn(self.entry.id, self.store.resolved())
+        # Явная команда с номером: предложение текущей загрузки после частичного
+        # сбоя может исчезнуть (новое окно стало «последним состоянием»).
+        self.assertIn(f"claude-tabs restore {self.entry.id}", self.out)
+
+    def test_shells_are_opened_only_on_first_restore(self):
+        e, _ = self.store.record(snap([["x", "s", "y"]], "A", 20))
+        self.run_restore({"x": True, "y": False}, [], entry=e)
+        self.run_restore({"y": True}, [], entry=e)
+        kinds = [[t["kind"] for t in p["windows"][0]["tabs"]] for p in self.plans]
+        self.assertEqual(kinds[0], ["claude", "shell", "claude"])
+        self.assertNotIn("shell", kinds[1])
+
+    def test_pinned_restore_unpins_and_resolves_base_only_on_full_success(self):
+        from claude_tabs.store import choose
+        base, _ = self.store.record(snap([["x", "y", "w"]], "A", 30))
+        self.store.pin(self.entry, "A")
+        c = choose(self.store.entries(), set(), "B", self.store.resolved(), pin=self.store.pinned())
+        self.assertEqual(c.source, "pinned")
+        self.assertEqual([t["session_id"] for t in c.extra], ["w"])
+        self.run_restore({"x": True, "y": True, "w": False}, [], entry=c.entry, choice=c)
+        self.assertIsNotNone(self.store.pinned())
+        self.assertEqual([t["session_id"] for t in self.plans[0]["windows"][-1]["tabs"]], ["x", "y", "w"])
+        self.run_restore({"x": True, "y": True, "w": True}, [], entry=c.entry, choice=c)
+        self.assertIsNone(self.store.pinned())
+        self.assertIn(base.id, self.store.resolved())
 
     def test_unknown_attachment_keeps_snapshot_offered(self):
         self.run_restore({"x": True, "y": True}, None)

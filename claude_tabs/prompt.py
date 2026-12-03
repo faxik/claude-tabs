@@ -12,7 +12,13 @@ def body_text(choice: Choice) -> str:
     e = choice.entry
     n = len(choice.restorable)
     wins = e.window_count()
-    if choice.source == "previous-boot":
+    if choice.source == "pinned":
+        n_pin = n - len(choice.extra)
+        text = (f"Вы закрепили {plural(n_pin, 'сессию', 'сессии', 'сессий')} Claude {fmt_time(choice.pinned_at)} "
+                f"(окон Konsole: {wins}). Открыть их снова?")
+        if choice.extra:
+            text += f" Добавятся и {plural(len(choice.extra), 'сессия', 'сессии', 'сессий')}, открытые после закрепления."
+    elif choice.source == "previous-boot":
         text = (f"До перезагрузки было открыто {plural(n, 'сессия', 'сессии', 'сессий')} Claude "
                 f"в {plural(wins, 'окне', 'окнах', 'окнах')} Konsole (снимок {fmt_time(e.last_seen)}). "
                 f"Открыть их снова?")

@@ -8,7 +8,16 @@ from .common import LOG, fmt_time, plural
 from .store import Choice
 
 
-def body_text(choice: Choice) -> str:
+def programs_text(programs: list[str], limit: int = 4) -> str:
+    """Фраза для уведомления: какие программы запустятся вместе с сессиями."""
+    if not programs:
+        return ""
+    shown = "; ".join(programs[:limit])
+    more = f" и ещё {len(programs) - limit}" if len(programs) > limit else ""
+    return f" В оболочках запустятся: {shown}{more}."
+
+
+def body_text(choice: Choice, programs: list[str] | None = None) -> str:
     e = choice.entry
     n = len(choice.restorable)
     wins = e.window_count()
@@ -25,12 +34,13 @@ def body_text(choice: Choice) -> str:
     else:
         text = (f"Не открыто {plural(n, 'сессия', 'сессии', 'сессий')} Claude, которые работали "
                 f"{fmt_time(e.last_seen)}. Открыть их снова?")
+    text += programs_text(programs or [])
     if choice.alternatives:
         text += " Есть и другие снимки: claude-tabs list."
     return text
 
 
-def ask(choice: Choice, runner=subprocess.run) -> str | None:
+def ask(choice: Choice, runner=subprocess.run, programs: list[str] | None = None) -> str | None:
     """Показать уведомление и дождаться ответа. Возвращает «restore», «dismiss»
     или None (уведомление закрыли без выбора)."""
     exe = shutil.which("notify-send")
@@ -39,7 +49,7 @@ def ask(choice: Choice, runner=subprocess.run) -> str | None:
         return None
     cmd = [exe, "--app-name=claude-tabs", "--icon=utilities-terminal", "--urgency=critical", "--wait",
            "--action=restore=Восстановить", "--action=dismiss=Не нужно",
-           "Вкладки Claude Code", body_text(choice)]
+           "Вкладки Claude Code", body_text(choice, programs)]
     LOG.debug("уведомление: %s", cmd)
     res = runner(cmd, capture_output=True, text=True)
     action = (res.stdout or "").strip().splitlines()[-1:] or [""]

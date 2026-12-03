@@ -3,22 +3,38 @@
 #   claude-tabs-tab <номер плана> <вкладка>
 # 1. Переходит в папку вкладки (её знает план; через командную строку путь не
 #    передаётся, потому что Konsole режет команду по пробелам).
-# 2. Запускает интерактивную оболочку пользователя, чтобы окружение было как
-#    при обычном запуске (PATH из .zshrc и т. п.), и в ней «claude-tabs run-tab»,
-#    который для вкладки с Claude заменяет себя на «claude --resume …».
-# 3. Когда Claude завершится, на его месте остаётся обычная оболочка.
+# 2. Если в панели была программа из правил (ssh, vim, tmux…) и оболочка — zsh
+#    или bash, запускает оболочку через обёртку из ../shell: та читает обычные
+#    файлы настройки пользователя и затем запускает программу обычным заданием
+#    (Ctrl+Z и fg работают, команда — в истории). Аргументы программы — файл с
+#    нулевыми байтами, который печатает «claude-tabs program-argv».
+# 3. Иначе запускает интерактивную оболочку пользователя, чтобы окружение было
+#    как при обычном запуске (PATH из .zshrc и т. п.), и в ней «claude-tabs
+#    run-tab», который для вкладки с Claude заменяет себя на «claude --resume …».
+#    Когда Claude завершится, на его месте остаётся обычная оболочка.
 here=$(dirname "$(readlink -f "$0")")
 ct="$here/claude-tabs"
+wrap="$(dirname "$here")/shell"
 shell="${SHELL:-/bin/sh}"
 dir=$("$ct" tab-dir "$1" "$2" 2>/dev/null) && [ -d "$dir" ] && cd -- "$dir"
-case "${shell##*/}" in
-  fish|nu|xonsh|elvish)
-    # Синтаксис $1/$0 этим оболочкам чужой: запускаем помощника отсюда
-    # (без окружения из их файлов настройки), затем саму оболочку.
-    "$ct" run-tab "$1" "$2"
-    exec "$shell" -i ;;
-esac
 # oh-my-zsh раз в две недели спрашивает «обновиться?» в первой интерактивной
 # оболочке; во вкладке, где сейчас стартует Claude, вопрос задержал бы его.
 export DISABLE_AUTO_UPDATE=true
+case "${shell##*/}" in
+  zsh|bash)
+    if argv=$("$ct" program-argv "$1" "$2"); then
+      export CLAUDE_TABS_ARGV="$argv" CLAUDE_TABS_DIR="$dir"
+      if [ "${shell##*/}" = zsh ]; then
+        [ -n "${ZDOTDIR+x}" ] && export CLAUDE_TABS_USER_ZDOTDIR="$ZDOTDIR"
+        export ZDOTDIR="$wrap/zsh"
+        exec "$shell" -i
+      fi
+      exec "$shell" --rcfile "$wrap/bash/rc" -i
+    fi ;;
+  fish|nu|xonsh|elvish)
+    # Синтаксис $1/$0 этим оболочкам чужой: запускаем помощника отсюда
+    # (без окружения из их файлов настройки), затем саму оболочку.
+    "$ct" run-tab --programs "$1" "$2"
+    exec "$shell" -i ;;
+esac
 exec "$shell" -i -c '"$1" run-tab "$2" "$3"; exec "$0" -i' "$shell" "$ct" "$1" "$2"

@@ -8,12 +8,14 @@ import secrets
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from .common import LOG, Paths, atomic_write_json, atomic_write_text, short_path
 from .layout import leaves, prune
 from .procfs import ProcFS, live_sessions
+from .programs import plan_command, program_line
 
 PLAN_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
 TAB_REF_RE = re.compile(r"w(\d+)t(\d+)")
@@ -44,7 +46,8 @@ def window_alive(w: dict, alive: set) -> bool:
 
 def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool = False, *,
                current_boot: str | None = None, alive_windows: set | None = None,
-               skip_shells: bool = False, extra: list[dict] | None = None) -> dict:
+               skip_shells: bool = False, extra: list[dict] | None = None,
+               rules=None, machine_id: str | None = None, programs: bool = True) -> dict:
     """Что именно откроем.
 
     Уже работающие сессии и повторы пропускаются. Оболочки не открываются, если
@@ -53,7 +56,10 @@ def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool 
     Окна, где не осталось ни одной сессии Claude, не открываются (если не
     попросили --all-windows). Деление экрана переносится из снимка: из дерева
     удаляются пропущенные панели. extra — сессии, открытые после закрепления:
-    они добавляются отдельными вкладками в последнее окно."""
+    они добавляются отдельными вкладками в последнее окно. Панели-оболочки с
+    программой из правил получают готовую команду (command) или причину, почему
+    её нет (program_why); решение принято при снимке, здесь лишь проверяется,
+    что за программу и сейчас решает то же правило (programs.plan_command)."""
     snap = entry.snapshot
     alive_windows = alive_windows or set()
     seen: set[str] = set()
@@ -95,6 +101,16 @@ def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool 
                 pane = {"kind": "shell", "cwd": t["cwd"], "profile": t.get("profile", ""),
                         "title": t.get("title", ""), "title_format": t.get("title_format"),
                         "foreground": t.get("foreground", "")}
+                prog = t.get("program")
+                if prog:
+                    cmd, why = plan_command(prog, rules, machine_id=machine_id,
+                                            snapshot_machine=snap.get("machine_id"), enabled=programs)
+                    pane["program_line"] = program_line(prog)
+                    pane["program_rule"] = prog.get("rule")
+                    if cmd:
+                        pane["command"] = cmd
+                    else:
+                        pane["program_why"] = why
             if pane is None:
                 continue
             index_of[ti] = len(panes)
@@ -459,8 +475,69 @@ def claim_session(paths: Paths, sid: str, proc: ProcFS, my_pid: int | None = Non
         guard.release()
 
 
+def _program_pane(paths: Paths, plan_id: str, ref: str, err) -> tuple[dict | None, int]:
+    """Панель плана с командой программы, если её можно запускать сейчас."""
+    try:
+        tab = find_tab(load_plan(paths, plan_id), ref)
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        LOG.error("вкладка %s/%s: план не прочитан: %s", plan_id, ref, exc)
+        return None, 2
+    cmd = tab.get("command") if tab.get("kind") == "shell" else None
+    if not cmd:
+        return None, 1
+    line = tab.get("program_line") or shlex.join(cmd)
+    if not os.path.isdir(tab.get("cwd") or ""):
+        LOG.warning("вкладка %s/%s: папки %s нет, «%s» не запущена", plan_id, ref, tab.get("cwd"), line)
+        print(f"claude-tabs: папки {tab.get('cwd')} больше нет, поэтому «{line}» я не запускаю.", file=err)
+        return None, 3
+    return tab, 0
+
+
+def claim_program(paths: Paths, plan_id: str, ref: str, cmd: list[str]) -> Path | None:
+    """Файл аргументов (каждый завершён нулевым байтом) — он же отметка «панель
+    плана запущена»: создаётся с O_EXCL, поэтому второй запуск той же панели
+    того же плана (ручное деление восстановленной панели: Konsole запускает в
+    новой части ту же команду) программу не повторяет."""
+    path = paths.launch_dir / f"{plan_id}.{ref}.argv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Сначала полный файл под временным именем, затем жёсткая ссылка на
+    # окончательное: появляется сразу целым (обрезанная команда не запустится) и
+    # не появляется вовсе, если имя уже занято.
+    fd, tmp = tempfile.mkstemp(prefix=f".{plan_id}.{ref}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(b"".join(os.fsencode(a) + b"\0" for a in cmd))
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return None
+    finally:
+        os.unlink(tmp)
+    return path
+
+
+def program_argv(paths: Paths, plan_id: str, ref: str, out=sys.stdout, err=sys.stderr) -> int:
+    """Для обёрток zsh/bash: напечатать путь к файлу аргументов программы панели.
+    Код 0 — программа будет запущена обёрткой; иначе — обычная оболочка."""
+    if not PLAN_ID_RE.fullmatch(plan_id) or not TAB_REF_RE.fullmatch(ref):
+        return 2
+    tab, code = _program_pane(paths, plan_id, ref, err)
+    if tab is None:
+        return code
+    path = claim_program(paths, plan_id, ref, tab["command"])
+    if path is None:
+        LOG.debug("вкладка %s/%s: программа этой панели уже запускалась, повторно не запускаю", plan_id, ref)
+        return 4
+    LOG.info("вкладка %s/%s: запускаю %s в %s (правило %s)", plan_id, ref, shlex.join(tab["command"]),
+             tab["cwd"], tab.get("program_rule"))
+    print(path, file=out)
+    return 0
+
+
 def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
-            execvp=os.execvp, sleep=time.sleep) -> int:
+            execvp=os.execvp, sleep=time.sleep, programs: bool = False) -> int:
     """Выполняется внутри восстановленной вкладки, в интерактивной оболочке
     пользователя (поэтому окружение — как при обычном запуске из zsh).
     Для вкладки с Claude заменяет себя на «claude --resume …»; когда Claude
@@ -472,6 +549,23 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
         print(f"claude-tabs: не удалось прочитать план восстановления ({exc}).", file=out)
         return 2
     if tab["kind"] != "claude":
+        if programs and tab.get("command"):
+            # Оболочки без обёртки (fish и др.): программа — до оболочки, без
+            # управления заданиями; zsh и bash идут через program_argv.
+            ptab, code = _program_pane(paths, plan_id, ref, out)
+            if ptab is None:
+                return code
+            if claim_program(paths, plan_id, ref, ptab["command"]) is None:
+                return 4
+            argv = ptab["command"]
+            LOG.info("вкладка %s/%s: запускаю %s в %s", plan_id, ref, shlex.join(argv), ptab["cwd"])
+            os.chdir(ptab["cwd"])
+            try:
+                execvp(argv[0], argv)
+            except OSError as exc:
+                print(f"claude-tabs: не удалось запустить {argv[0]}: {exc}", file=out)
+                return 5
+            return 0
         LOG.debug("вкладка %s/%s: обычная оболочка в %s", plan_id, ref, tab.get("cwd"))
         return 0
     sid, cwd = tab["session_id"], tab["cwd"]

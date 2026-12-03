@@ -36,7 +36,54 @@ class ProcFS:
             raw = (self.root / str(pid) / "cmdline").read_bytes()
         except OSError:
             return []
-        return [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0") if a]
+        # Аргументы завершаются нулевым байтом; пустые аргументы (ssh -i '' host)
+        # тоже значимы, поэтому отрезается только последний разделитель.
+        if not raw:
+            return []
+        if raw.endswith(b"\0"):
+            raw = raw[:-1]
+        return [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0")]
+
+    def comm(self, pid: int) -> str | None:
+        """Имя процесса: у программы — имя запущенного файла, у сценария с #! —
+        имя сценария (ядро обрезает до 15 знаков)."""
+        try:
+            return (self.root / str(pid) / "comm").read_bytes().rstrip(b"\n").decode("utf-8", "surrogateescape")
+        except OSError:
+            return None
+
+    def exe(self, pid: int) -> str | None:
+        return self._link(pid, "exe")
+
+    def fd_target(self, pid: int, fd: int) -> str | None:
+        return self._link(pid, f"fd/{fd}")
+
+    def namespace(self, pid: int, kind: str) -> str | None:
+        return self._link(pid, f"ns/{kind}")
+
+    def uid(self, pid: int) -> int | None:
+        try:
+            return (self.root / str(pid)).stat().st_uid
+        except OSError:
+            return None
+
+    def environ(self, pid: int) -> dict[str, str] | None:
+        try:
+            raw = (self.root / str(pid) / "environ").read_bytes()
+        except OSError:
+            return None
+        env = {}
+        for item in raw.split(b"\0"):
+            key, sep, value = item.partition(b"=")
+            if sep:
+                env[key.decode("utf-8", "surrogateescape")] = value.decode("utf-8", "surrogateescape")
+        return env
+
+    def _link(self, pid: int, name: str) -> str | None:
+        try:
+            return os.readlink(self.root / str(pid) / name)
+        except OSError:
+            return None
 
     def cwd(self, pid: int) -> str | None:
         try:

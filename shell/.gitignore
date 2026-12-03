@@ -1,0 +1,3 @@
+# compinit из /etc/zsh/zshrc пишет кэш дополнений в $ZDOTDIR, а пока zsh читает
+# системный zshrc, ZDOTDIR указывает на папку обёртки (см. zsh/.zshenv).
+.zcompdump*

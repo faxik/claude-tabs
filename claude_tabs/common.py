@@ -107,13 +107,13 @@ def setup_logging(paths: Paths, debug: bool, quiet: bool = False) -> None:
     try:
         paths.state_dir.mkdir(parents=True, exist_ok=True)
         fh = logging.handlers.RotatingFileHandler(
-            paths.log_file, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+            paths.log_file, maxBytes=1_000_000, backupCount=2, encoding="utf-8", errors="backslashreplace")
         fh.setLevel(logging.INFO)
         fh.setFormatter(fmt)
         LOG.addHandler(fh)
         if debug:
             dh = logging.handlers.RotatingFileHandler(
-                paths.debug_log, maxBytes=5_000_000, backupCount=2, encoding="utf-8")
+                paths.debug_log, maxBytes=5_000_000, backupCount=2, encoding="utf-8", errors="backslashreplace")
             dh.setLevel(logging.DEBUG)
             dh.setFormatter(fmt)
             LOG.addHandler(dh)
@@ -129,6 +129,20 @@ def setup_logging(paths: Paths, debug: bool, quiet: bool = False) -> None:
     LOG.addHandler(sh)
 
 
+def dump_json(data) -> str:
+    """JSON для записи на диск. Аргументы процессов читаются из /proc с
+    surrogateescape: байт не из UTF-8 (имя файла из архива Windows) становится
+    «суррогатом», которого в UTF-8 нет, и обычная запись падала бы — вместе со
+    всем снимком. Такой текст пишется с экранированием \\uXXXX (только ASCII) и
+    при чтении json.loads возвращает те же суррогаты, то есть исходные байты."""
+    text = json.dumps(data, ensure_ascii=False, indent=1)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(data, ensure_ascii=True, indent=1)
+    return text
+
+
 def atomic_write_json(path: Path, data) -> None:
     """Записать файл так, чтобы он пережил аварийное выключение.
 
@@ -140,7 +154,7 @@ def atomic_write_json(path: Path, data) -> None:
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=1)
+            fh.write(dump_json(data))
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())

@@ -10,9 +10,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -58,6 +60,10 @@ def main() -> int:
     proc = ProcFS()
     before = set(bus.services())
     ct = str(REPO / "bin" / "claude-tabs")
+    if os.environ.get("IT_PHASE") == "programs":   # только фаза 7, для отладки
+        programs_phase(env, ct, bus, proc)
+        print("\nПРОВАЛЕНО проверок: %d" % len(FAILS) if FAILS else "\nВсе проверки прошли.")
+        return 1 if FAILS else 0
     print("1. Восстановление снимка из «предыдущей загрузки»")
     r = subprocess.run([ct, "restore", "-y", "--delay", "0.3"], env=env, capture_output=True, text=True, timeout=180)
     print("\n".join("     | " + l for l in r.stdout.splitlines()))
@@ -129,13 +135,17 @@ def main() -> int:
               and "-i" in proc.cmdline(after["shell_pid"]),
               f"первая вкладка жива: {proc.cmdline(after['shell_pid'])} в «{Path(proc.cwd(after['shell_pid']) or '').name}»")
     finally:
-        if os.environ.get("IT_KEEP_OPEN"):
+        keep = bool(os.environ.get("IT_KEEP_OPEN"))
+        if keep:
             print(f"Окно оставлено открытым для разбора: процесс Konsole {kpid}, временная папка {tmp}")
-            return 1
-        os.kill(kpid, signal.SIGTERM)
-        time.sleep(1)
+        else:
+            os.kill(kpid, signal.SIGTERM)
+            time.sleep(1)
+    if keep:
+        return 1
     prompt_phase(env, ct, bus)
     split_phase(env, ct, bus, proc)
+    programs_phase(env, ct, bus, proc)
     if FAILS:
         print(f"\nПРОВАЛЕНО проверок: {len(FAILS)}. Временная папка оставлена для разбора: {tmp}")
         return 1
@@ -258,6 +268,147 @@ def split_phase(base_env, ct, bus, proc):
     if not FAILS:
         shutil.rmtree(tmp3, ignore_errors=True)
 
+
+
+PROBE = r'''#!/usr/bin/env python3
+import json, os, sys
+parent = open(f"/proc/{os.getppid()}/cmdline", "rb").read().split(b"\0")[0].decode()
+with open(os.environ["IT_PROBE_OUT"], "a") as f:
+    f.write(json.dumps({"argv": [os.fsencode(a).hex() for a in sys.argv[1:]], "cwd": os.getcwd(), "parent": parent,
+                        "job": os.getpgrp() == os.tcgetpgrp(0) and os.getpgrp() != os.getsid(0)}) + "\n")
+'''
+
+
+def _wait_fg(bus, proc, svc, name, timeout=12.0):
+    """Номер процесса переднего плана единственной вкладки окна, когда там name."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            win = bus.windows(svc)[0]
+            info = bus.session_info(svc, bus.session_list(svc, win)[0])
+            argv = proc.cmdline(info["fg_pid"])
+            if info["fg_pid"] != info["shell_pid"] and argv and os.path.basename(argv[0]) == name:
+                return info
+        except Exception:  # noqa: BLE001 — окно ещё поднимается
+            pass
+        time.sleep(0.3)
+    return None
+
+
+def programs_phase(base_env, ct, bus, proc):
+    """Программы во вкладках. Снимок: настоящие ssh (к местному порту, который
+    молчит), tmux (свой сервер в отдельной папке TMUX_TMPDIR) и vim — каждый
+    заданием переднего плана оболочки в своём тестовом окне. Восстановление:
+    программа из правила пользователя запускается заданием bash с точными
+    аргументами (bash, а не zsh: .zshrc владельца пишет историю в его файл)."""
+    from claude_tabs.programs import load_rules, read_machine_id
+    print("7. Программы во вкладках: снимок настоящих ssh, tmux, vim и восстановление программы")
+    tmp4 = Path(tempfile.mkdtemp(prefix="claude-tabs-it-"))
+    # vim проверяет, не во временной ли папке файл, поэтому рабочая папка — не в /tmp
+    work = Path.home() / ".cache" / f"claude-tabs-it-{os.getpid()}"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "notes.txt").write_text("заметки\n")
+    env = dict(base_env)
+    env.update(CLAUDE_CONFIG_DIR=str(tmp4 / "claude"), CLAUDE_TABS_STATE_DIR=str(tmp4 / "state"),
+               CLAUDE_TABS_CONFIG_DIR=str(tmp4 / "config"), CLAUDE_TABS_TEST_LOG=str(tmp4 / "log"),
+               IT_PROBE_OUT=str(tmp4 / "probe.jsonl"), SHELL=shutil.which("bash"), HISTFILE=str(tmp4 / "hist"))
+    (tmp4 / "log").mkdir()
+    (tmp4 / "config").mkdir()
+    (tmp4 / "config" / "programs.toml").write_text('[ct-probe]\nargs = "any"\n')
+    probe = tmp4 / "bin" / "ct-probe"
+    probe.parent.mkdir()
+    probe.write_text(PROBE)
+    probe.chmod(0o755)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    held = []
+    threading.Thread(target=lambda: [held.append(srv.accept()) for _ in range(4)], daemon=True).start()
+    tmdir = tmp4 / "tm"
+    tmdir.mkdir(mode=0o700)
+    scripts = {
+        "ssh": f'exec bash --norc --noprofile -i -c "ssh -p {port} 127.0.0.1; exec bash --norc -i"',
+        "tmux": f'export TMUX_TMPDIR={tmdir}; exec bash --norc --noprofile -i -c "tmux new-session -s it-work; exec bash --norc -i"',
+        "vim": 'exec bash --norc --noprofile -i -c "vim -n notes.txt; exec bash --norc -i"',
+    }
+    opened = {}
+    try:
+        for name, body in scripts.items():
+            script = tmp4 / f"tab-{name}.sh"
+            script.write_text(body + "\n")
+            before = set(bus.services())
+            subprocess.Popen(["konsole", "--separate", "--workdir", str(work), "-e", "bash", str(script)], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            end = time.monotonic() + 10
+            while time.monotonic() < end and not (set(bus.services()) - before):
+                time.sleep(0.2)
+            new = sorted(set(bus.services()) - before)
+            if new:
+                opened[name] = new[0]
+        check(len(opened) == 3, f"открылись три тестовых окна ({sorted(opened)})")
+        fg = {name: _wait_fg(bus, proc, svc, name) for name, svc in opened.items()}
+        check(all(fg.values()), f"в каждом окне программа — задание переднего плана оболочки "
+                                f"({ {n: bool(v) for n, v in fg.items()} })")
+        r = subprocess.run([ct, "probe", "--json"], env=env, capture_output=True, text=True, timeout=60)
+        snap = json.loads(r.stdout) if r.returncode == 0 else {"windows": []}
+        progs = {}
+        for name, svc in opened.items():
+            w = next((w for w in snap["windows"] if w["service"] == svc), None)
+            progs[name] = (w["tabs"][0].get("program") if w and w["tabs"] else None) or {}
+        check(progs["ssh"].get("command") == ["ssh", "-p", str(port), "127.0.0.1"] and not progs["ssh"].get("refused"),
+              f"ssh в снимке: вернётся той же командой ({progs['ssh'].get('command') or progs['ssh'].get('refused')})")
+        check(progs["tmux"].get("command") == ["tmux", "new-session", "-A", "-s", "it-work"],
+              f"tmux: имя сеанса захвачено у своего сервера ({progs['tmux'].get('command') or progs['tmux'].get('refused')})")
+        check(progs["vim"].get("command") == ["vim", "-n", "notes.txt"] and str(progs["vim"].get("exe", "")).startswith("/"),
+              f"vim: вернётся с файлом ({progs['vim'].get('command') or progs['vim'].get('refused')}, {progs['vim'].get('exe')})")
+        check(snap.get("machine_id") == read_machine_id(), "в снимке идентификатор машины")
+    finally:
+        for svc in opened.values():
+            os.kill(int(svc.rsplit("-", 1)[1]), signal.SIGTERM)
+        subprocess.run(["tmux", "kill-server"], env={**os.environ, "TMUX_TMPDIR": str(tmdir)}, capture_output=True)
+        srv.close()
+        for conn, _ in held:
+            conn.close()
+        time.sleep(1)
+
+    print("   восстановление: программа — заданием bash, с точными аргументами, один раз")
+    paths = Paths(tmp4 / "claude", tmp4 / "state", tmp4 / "config")
+    rule = load_rules(tmp4 / "config").by_name("ct-probe")
+    argv = [str(probe), "x y", "", "--flag", "$(touch PWN)"]
+    shell = lambda **kw: {"kind": "shell", "cwd": str(work), "profile": "", "title": "", **kw}
+    claude = {"kind": "claude", "session_id": "it-q1", "cwd": str(work), "flags": [], "name": "q1", "status": "idle",
+              "title": "q1", "profile": "", "extra": False}
+    ok_prog = {"rule": "ct-probe", "fingerprint": rule.fingerprint, "names": ["ct-probe"], "argv": argv, "command": argv}
+    bad_prog = {**ok_prog, "refused": "лишние аргументы", "command": None}
+    Store(paths).record({"version": 2, "taken_at": time.time() - 600, "boot_id": "it-previous-boot", "outside": [],
+                         "machine_id": read_machine_id(),
+                         "windows": [{"service": "x", "window": "/Windows/1", "current_index": 0, "layout": None,
+                                      "tabs": [claude, shell(program=ok_prog), shell(program=bad_prog), shell()]}]})
+    before = set(bus.services())
+    r = subprocess.run([ct, "restore", "-y", "--delay", "0.2"], env=env, capture_output=True, text=True, timeout=180)
+    print("\n".join("     | " + line for line in r.stdout.splitlines()))
+    check(r.returncode == 0, f"restore с программами успешен (код {r.returncode}) {r.stderr.strip()[-300:]}")
+    check("запущу:" in r.stdout and "не запускаю: лишние аргументы" in r.stdout, "план назвал запуск и отказ")
+    new = sorted(set(bus.services()) - before)
+    try:
+        time.sleep(4)
+        runs = [json.loads(x) for x in (tmp4 / "probe.jsonl").read_text().splitlines()] \
+            if (tmp4 / "probe.jsonl").exists() else []
+        check(len(runs) == 1, f"программа запущена ровно один раз ({len(runs)})")
+        if runs:
+            check(runs[0]["argv"] == [os.fsencode(a).hex() for a in argv[1:]], "аргументы дошли без изменений")
+            check(runs[0]["job"], "программа — задание переднего плана оболочки")
+            check(os.path.basename(runs[0]["parent"]) == "bash", f"родитель — bash пользователя ({runs[0]['parent']})")
+            check(runs[0]["cwd"] == str(work), f"в папке панели ({runs[0]['cwd']})")
+        check(not (work / "PWN").exists() and not (Path.home() / "PWN").exists(), "данные не исполнены")
+    finally:
+        for svc in new:
+            os.kill(int(svc.rsplit("-", 1)[1]), signal.SIGTERM)
+        time.sleep(1)
+        shutil.rmtree(work, ignore_errors=True)
+    if not FAILS:
+        shutil.rmtree(tmp4, ignore_errors=True)
 
 if __name__ == "__main__":
     sys.exit(main())

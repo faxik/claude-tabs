@@ -1,0 +1,57 @@
+# Встроенные правила claude-tabs: какие программы во вкладках Konsole запускать
+# снова после перезагрузки (кроме самого Claude). Менять этот файл не нужно:
+# ваш файл ~/.config/claude-tabs/programs.toml меняет и дополняет эти правила
+# (таблица с тем же именем меняет только названные в ней ключи; enabled = false
+# отключает правило). Образец: claude-tabs programs --example.
+# Устройство и причины каждого ограничения — docs/design.md, «Третья итерация».
+
+# ssh: только интерактивный вход «ssh [ключи] хост». Не повторяются удалённая
+# команда (ssh хост команда), -o RemoteCommand/ProxyCommand/LocalCommand, туннели
+# и проброс портов (-L -R -D -W -w -g -N -f), управление соединением (-O -M),
+# -T, -G, -s и -F (разовый файл настроек мог бы нести команду или туннель).
+[ssh]
+programs = ["ssh"]
+exe = ["ssh"]
+restore = ["{argv}"]
+
+[ssh.args]
+short = "46AaCKkqtvXxYyB:b:c:e:I:i:J:l:m:o:P:p:S:"
+paths = ["I", "i", "S"]   # библиотека, ключ, сокет: из временной папки не повторяются
+min = 1
+max = 1
+values = { o = [
+  "AddKeysToAgent=*", "Compression=*", "ConnectTimeout=*", "ForwardAgent=*",
+  "ForwardX11=*", "ForwardX11Trusted=*", "IdentitiesOnly=*", "IdentityFile=*",
+  "Port=*", "PreferredAuthentications=*", "PubkeyAuthentication=*",
+  "ServerAliveCountMax=*", "ServerAliveInterval=*", "User=*",
+] }
+
+# vim: та же командная строка в папке панели. Не повторяются -c, --cmd, +команда,
+# -S, -s, -w, -W (выполняют команды или сценарии), «-» (стандартный ввод),
+# адреса (scp://…) и временные файлы (так редактор открывают git и zsh).
+# -o2/-O2/-p2 не принимаются: у разбора нет «необязательного значения».
+[vim]
+programs = ["vim", "vi", "view", "vimdiff", "rvim", "rview", "nvim"]
+exe = ["vim", "vim.*", "nvim"]
+restore = ["{argv}"]
+
+[vim.args]
+short = "RdbMmnNCZyoOp"
+long = ["clean", "noplugin"]
+files = true
+
+# tmux: подключиться к сеансу, который был в панели, а если его нет (после
+# перезагрузки сервер tmux погиб) — создать пустой с тем же именем в папке
+# панели. Имя сеанса узнаётся при снимке из списка клиентов сервера по номеру
+# процесса клиента. Не повторяются -L и -S (свой сервер), -c (команда), -f
+# (другой файл настроек), -C и -D. Содержимое окон tmux не возвращается.
+[tmux]
+programs = ["tmux"]
+exe = ["tmux"]
+capture = ["tmux", "list-clients", "-F", "#{client_pid}\t#{session_name}"]
+capture_env = ["TMUX_TMPDIR"]
+restore = ["tmux", "new-session", "-A", "-s", "{captured}"]
+
+[tmux.args]
+short = "2lNuv"
+order = "first"

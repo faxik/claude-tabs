@@ -13,8 +13,9 @@ from .common import (LOG, FileLock, Paths, debug_requested, fmt_time, plural, se
                      short_path)
 from .konsole import DBusError, KonsoleBus
 from .procfs import ProcFS, live_sessions
-from .restore import (build_plan, launch, manual_command, plan_claude_tabs, run_tab, settle_check,
-                      tab_dir, verify)
+from .programs import EXAMPLE, annotate, load_rules, program_line, read_machine_id
+from .restore import (build_plan, launch, manual_command, plan_claude_tabs, program_argv, run_tab,
+                      settle_check, tab_dir, verify)
 from .layout import leaves
 from .snapshot import claude_tabs, observe, window_tabs
 from .store import Store, choose, is_resolved, restorable
@@ -45,6 +46,28 @@ def _live_ids(paths: Paths, proc: ProcFS) -> set[str]:
     return {s.session_id for s in live_sessions(paths.sessions_dir, proc)}
 
 
+def _annotate(snap: dict, proc: ProcFS, paths: Paths, rules=None):
+    """Дописать в снимок программы панелей по правилам. Ошибка здесь не должна
+    срывать снимок сессий Claude: она пишется в журнал, снимок — без программ."""
+    try:
+        rules = rules if rules is not None else load_rules(paths.config_dir)
+        annotate(snap, proc, rules)
+        return rules
+    except Exception:  # noqa: BLE001
+        LOG.exception("программы панелей не разобраны; снимок записан без них")
+        return None
+
+
+def _show_template(items) -> str:
+    """Шаблон команды для показа: подстановки — как есть, табуляция — \\t."""
+    return " ".join(x if x in ("{argv}", "{args}") else shlex.quote(x) for x in items).replace("\t", "\\t")
+
+
+def _plan_programs(plan: dict) -> list[str]:
+    return [t.get("program_line") or shlex.join(t["command"])
+            for w in plan["windows"] for t in w["tabs"] if t.get("command")]
+
+
 # --- команды ---------------------------------------------------------------
 
 def cmd_save(args, paths: Paths) -> int:
@@ -64,6 +87,7 @@ def cmd_save(args, paths: Paths) -> int:
         except DBusError as exc:
             LOG.warning("снимок не записан: %s", exc)
             return 2
+        _annotate(snap, proc, paths)
         store = Store(paths)
         entry, created = store.record(snap)
         n_claude = len(entry.claude_tabs())
@@ -91,6 +115,7 @@ def cmd_probe(args, paths: Paths) -> int:
     except DBusError as exc:
         print(f"Не удалось опросить Konsole: {exc}", file=sys.stderr)
         return 2
+    _annotate(snap, proc, paths)
     if args.json:
         print(json.dumps(snap, ensure_ascii=False, indent=1))
         return 0
@@ -109,6 +134,11 @@ def _pane_lines(t: dict, live: set[str], commands: bool) -> list[str]:
         if commands:
             lines.append(f"    вручную: {manual_command(t)}")
         return lines
+    prog = t.get("program")
+    if prog:
+        verdict = (f"не вернётся: {prog['refused']}" if prog.get("refused")
+                   else f"вернётся по правилу {prog['rule']}")
+        return [f"оболочка — {short_path(t['cwd'])}; на переднем плане: {program_line(prog)} — {verdict}"]
     fg = f"; на переднем плане было: {t['foreground']}" if t.get("foreground") else ""
     return [f"оболочка — {short_path(t['cwd'])}{fg}"]
 
@@ -228,6 +258,10 @@ def _plan_pane(t: dict) -> list[str]:
         busy = " — в момент снимка была занята работой, задачу прервало" if t.get("status") == "busy" else ""
         late = " (открыта после закрепления)" if t.get("after_pin") else ""
         return [f"Claude «{label}» — {short_path(t['cwd'])}{late}{busy}"]
+    if t.get("command"):
+        return [f"оболочка — {short_path(t['cwd'])}; запущу: {shlex.join(t['command'])} (правило {t.get('program_rule')})"]
+    if t.get("program_why"):
+        return [f"оболочка — {short_path(t['cwd'])}; {t.get('program_line')} не запускаю: {t['program_why']}"]
     return [f"оболочка — {short_path(t['cwd'])}"]
 
 
@@ -266,7 +300,7 @@ def _alive_windows(bus, proc: ProcFS) -> set:
 
 
 def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool, delay: float,
-               from_prompt: bool = False, choice=None) -> int:
+               from_prompt: bool = False, choice=None, programs: bool = True) -> int:
     proc = ProcFS()
     store = Store(paths)
     lock = FileLock(paths.restore_lock)
@@ -287,11 +321,14 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
                 LOG.warning("не удалось узнать, какие окна Konsole открыты (%s): оболочки будут открыты все", exc)
         plan = build_plan(entry, live, delay=delay, all_windows=all_windows, current_boot=boot,
                           alive_windows=alive, skip_shells=store.attempted_in_boot(entry.id, boot),
-                          extra=choice.extra if pinned else None)
+                          extra=choice.extra if pinned else None, rules=load_rules(paths.config_dir),
+                          machine_id=read_machine_id(), programs=programs)
         n = len(plan_claude_tabs(plan))
+        progs = _plan_programs(plan)
         what = f"закреплённый вами {fmt_time(choice.pinned_at)} снимок" if pinned else "снимок"
         print(f"{what[0].upper() + what[1:]} {entry.id} ({fmt_time(entry.last_seen)}): открыть "
-              f"{plural(n, 'сессию', 'сессии', 'сессий')} Claude в {plural(len(plan['windows']), 'окне', 'окнах', 'окнах')}.")
+              f"{plural(n, 'сессию', 'сессии', 'сессий')} Claude в {plural(len(plan['windows']), 'окне', 'окнах', 'окнах')}"
+              + (f" и запустить {plural(len(progs), 'программу', 'программы', 'программ')} в оболочках." if progs else "."))
         _print_plan(plan)
         if not plan["windows"]:
             print("\nОткрывать нечего: все сессии из снимка уже работают.")
@@ -371,7 +408,8 @@ def cmd_restore(args, paths: Paths) -> int:
         for e, n, label in choice.alternatives:
             print(f"  {e.id} ({label}, {fmt_time(e.last_seen)}): не открыто {n}; claude-tabs restore {e.id}")
         print()
-    return do_restore(paths, entry, args.yes, args.dry_run, args.all_windows, args.delay, choice=choice)
+    return do_restore(paths, entry, args.yes, args.dry_run, args.all_windows, args.delay, choice=choice,
+                      programs=not args.no_programs)
 
 
 def cmd_prompt(args, paths: Paths) -> int:
@@ -393,10 +431,22 @@ def cmd_prompt(args, paths: Paths) -> int:
             LOG.info("уведомление не нужно: восстанавливать нечего")
             return 0
         LOG.info("предлагаю снимок %s (%s), сессий %s", choice.entry.id, choice.source, len(choice.restorable))
-        action = ask(choice)
+        # Кнопка «Восстановить» запускает без плана, поэтому программы, которые
+        # запустятся, названы в самом уведомлении. Окна здесь считаются закрытыми:
+        # восстановление может открыть меньше названного, но не больше.
+        try:
+            progs = _plan_programs(build_plan(
+                choice.entry, _live_ids(paths, proc), current_boot=proc.boot_id(),
+                skip_shells=store.attempted_in_boot(choice.entry.id, proc.boot_id()),
+                extra=choice.extra if choice.source == "pinned" else None,
+                rules=load_rules(paths.config_dir), machine_id=read_machine_id()))
+        except Exception:  # noqa: BLE001 — без списка программ они не запускаются (см. ниже)
+            LOG.exception("список программ для уведомления не составлен")
+            progs = None
+        action = ask(choice, programs=progs or [])
         if action == "restore":
             return do_restore(paths, choice.entry, yes=True, dry_run=False, all_windows=False,
-                              delay=args.delay, from_prompt=True, choice=choice)
+                              delay=args.delay, from_prompt=True, choice=choice, programs=progs is not None)
         if action == "dismiss":
             store.mark_resolved([choice.entry.id] + ([choice.base.id] if choice.base else []), "dismissed")
             if choice.source == "pinned":
@@ -493,6 +543,7 @@ def cmd_pin(args, paths: Paths) -> int:
         except DBusError as exc:
             print(f"Не удалось опросить Konsole, ничего не закреплено: {exc}", file=sys.stderr)
             return 2
+        _annotate(snap, proc, paths)
         if not claude_tabs(snap):
             print("Закреплять нечего: ни в одной вкладке Konsole сейчас не работает Claude.")
             return 1
@@ -519,8 +570,62 @@ def cmd_pin(args, paths: Paths) -> int:
     return 0
 
 
+def cmd_programs(args, paths: Paths) -> int:
+    if args.example:
+        print(EXAMPLE, end="")
+        return 0
+    rules = load_rules(paths.config_dir)
+    exists = rules.user_file.exists()
+    print(f"Ваш файл правил: {rules.user_file}" + ("" if exists else
+          f" (его нет; образец: claude-tabs programs --example > {shlex.quote(str(rules.user_file))})"))
+    if rules.fatal:
+        print(f"\n{rules.fatal[0].upper()}{rules.fatal[1:]}.")
+    else:
+        print("\nПравила (решает первое подходящее; ваши раньше встроенных):")
+        for r in rules.rules:
+            state = (f"С ОШИБКОЙ — только запрещает: {r.broken}" if r.broken
+                     else ("включено" if r.enabled else "выключено"))
+            print(f"  [{r.name}] — {r.source}; программы: {', '.join(r.programs)}; {state}")
+            if not r.broken and r.enabled:
+                shown = "та же командная строка" if r.restore == ("{argv}",) else _show_template(r.restore)
+                print(f"      запуск: {shown}" + (f"; захват: {_show_template(r.capture)}" if r.capture else ""))
+    proc = ProcFS()
+    try:
+        snap = observe(KonsoleBus(), proc, paths.sessions_dir)
+    except DBusError as exc:
+        print(f"\nОткрытые панели не проверены: Konsole не ответил ({exc}).")
+        return 0 if not rules.fatal else 1
+    _annotate(snap, proc, paths, rules)
+    progs, others = [], {}
+    for w in snap.get("windows", []):
+        for t in w["tabs"]:
+            if t["kind"] != "shell":
+                continue
+            if t.get("program"):
+                progs.append(t)
+            elif t.get("foreground"):
+                name = t["foreground"].split()[0].rsplit("/", 1)[-1]
+                others[name] = others.get(name, 0) + 1
+    print("\nСейчас в панелях Konsole:")
+    if not progs and not others:
+        print("  программ на переднем плане нет (только оболочки и Claude).")
+    for t in progs:
+        p = t["program"]
+        verdict = (f"не вернётся: {p['refused']}" if p.get("refused")
+                   else f"вернётся: {shlex.join(p['command'])} (правило {p['rule']})")
+        print(f"  • {short_path(t['cwd'])}: {program_line(p)} — {verdict}")
+    if others:
+        listed = ", ".join(f"{n} ({c})" if c > 1 else n for n, c in sorted(others.items()))
+        print(f"  Без правил (вернутся пустой оболочкой): {listed}.")
+    return 0 if not rules.fatal else 1
+
+
 def cmd_run_tab(args, paths: Paths) -> int:
-    return run_tab(paths, args.plan, args.tab, ProcFS())
+    return run_tab(paths, args.plan, args.tab, ProcFS(), programs=args.programs)
+
+
+def cmd_program_argv(args, paths: Paths) -> int:
+    return program_argv(paths, args.plan, args.tab)
 
 
 def cmd_tab_dir(args, paths: Paths) -> int:
@@ -579,6 +684,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true", help="только показать план")
     s.add_argument("--all-windows", action="store_true", help="открыть и окна, где нет сессий Claude")
     s.add_argument("--delay", type=float, default=0.8, help="пауза между запусками сессий, с (0.8)")
+    s.add_argument("--no-programs", action="store_true",
+                   help="не запускать программы из правил (ssh, vim, tmux…) — только оболочки")
     s.set_defaults(func=cmd_restore)
 
     s = sub.add_parser("prompt", help="уведомление «восстановить?» (запускается при входе)")
@@ -598,6 +705,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
     s.set_defaults(func=cmd_debug)
 
+    s = sub.add_parser("programs", help="правила для программ во вкладках (ssh, vim, tmux…) и что вернётся сейчас")
+    s.add_argument("--example", action="store_true", help="напечатать образец файла правил")
+    s.set_defaults(func=cmd_programs)
+
     s = sub.add_parser("status", help="состояние таймера, снимков и журналов")
     s.set_defaults(func=cmd_status)
 
@@ -610,9 +721,14 @@ def build_internal_parser() -> argparse.ArgumentParser:
     p.add_argument("--debug", action="store_true")
     sub = p.add_subparsers(dest="command", required=True, parser_class=_Parser)
     s = sub.add_parser("run-tab")
+    s.add_argument("--programs", action="store_true")
     s.add_argument("plan")
     s.add_argument("tab")
     s.set_defaults(func=cmd_run_tab)
+    s = sub.add_parser("program-argv")
+    s.add_argument("plan")
+    s.add_argument("tab")
+    s.set_defaults(func=cmd_program_argv, quiet_logging=True)
     s = sub.add_parser("tab-dir")
     s.add_argument("plan")
     s.add_argument("tab")
@@ -622,7 +738,14 @@ def build_internal_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    internal = any(a in ("run-tab", "tab-dir") for a in argv[:2])
+    # Командные строки программ могут содержать байты не из UTF-8: печатаются
+    # как есть, а не роняют команду.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="surrogateescape")
+        except (AttributeError, ValueError):
+            pass
+    internal = any(a in ("run-tab", "tab-dir", "program-argv") for a in argv[:2])
     parser = build_internal_parser() if internal else build_parser()
     args = parser.parse_args(argv)
     paths = Paths.from_env()

@@ -192,6 +192,7 @@ def _shell_tab(tab: dict, proc: ProcFS) -> dict:
         "cwd": cwd or str(Path.home()),
         "cwd_unknown": cwd is None,
         "shell_pid": tab["shell_pid"],
+        "fg_pid": fg or None,
         "title": tab.get("title", ""),
         "title_format": tab.get("title_format"),
         "profile": tab.get("profile", ""),

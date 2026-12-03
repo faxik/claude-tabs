@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=claude-tabs: предложить восстановить вкладки
+Comment=Уведомление после входа, если до перезагрузки были открыты сессии Claude Code
+Exec=@BIN@ prompt --wait 15
+Icon=utilities-terminal
+NoDisplay=true
+X-KDE-autostart-phase=2

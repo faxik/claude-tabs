@@ -1,0 +1,4 @@
+#!/bin/bash
+# Заглушка вместо claude для сквозной проверки: argv[0] оканчивается на /claude,
+# поэтому claude-tabs принимает её за Claude Code.
+exec -a "$0" /usr/bin/python3 -I "$(dirname "$0")/stub_claude.py" "$@"

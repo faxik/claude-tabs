@@ -1,0 +1,11 @@
+[Unit]
+Description=claude-tabs: снимок вкладок Konsole с сессиями Claude Code
+Documentation=file://@REPO@/README.md
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=@BIN@ save --quiet
+Nice=10
+TimeoutStartSec=60

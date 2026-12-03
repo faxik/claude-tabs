@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Восстановить вкладки Claude
+Comment=Открыть заново вкладки Konsole с сессиями Claude Code из последнего снимка
+Exec=@BIN@ prompt
+Icon=utilities-terminal
+Categories=Utility;
+Terminal=false

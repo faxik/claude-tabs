@@ -1,0 +1,13 @@
+[Unit]
+Description=claude-tabs: снимок вкладок каждые 2 минуты
+Documentation=file://@REPO@/README.md
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Timer]
+OnActiveSec=20s
+OnUnitActiveSec=2min
+AccuracySec=5s
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,48 @@
+"""Уведомление при входе в систему: «найден снимок, восстановить?»."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+
+from .common import LOG, fmt_time, plural
+from .store import Choice
+
+
+def body_text(choice: Choice) -> str:
+    e = choice.entry
+    n = len(choice.restorable)
+    wins = e.window_count()
+    if choice.source == "previous-boot":
+        text = (f"До перезагрузки было открыто {plural(n, 'сессия', 'сессии', 'сессий')} Claude "
+                f"в {plural(wins, 'окне', 'окнах', 'окнах')} Konsole (снимок {fmt_time(e.last_seen)}). "
+                f"Открыть их снова?")
+    else:
+        text = (f"Не открыто {plural(n, 'сессия', 'сессии', 'сессий')} Claude, которые работали "
+                f"{fmt_time(e.last_seen)}. Открыть их снова?")
+    if choice.alternatives:
+        text += " Есть и другие снимки: claude-tabs list."
+    return text
+
+
+def ask(choice: Choice, runner=subprocess.run) -> str | None:
+    """Показать уведомление и дождаться ответа. Возвращает «restore», «dismiss»
+    или None (уведомление закрыли без выбора)."""
+    exe = shutil.which("notify-send")
+    if not exe:
+        LOG.error("нет программы notify-send (пакет libnotify-bin)")
+        return None
+    cmd = [exe, "--app-name=claude-tabs", "--icon=utilities-terminal", "--urgency=critical", "--wait",
+           "--action=restore=Восстановить", "--action=dismiss=Не нужно",
+           "Вкладки Claude Code", body_text(choice)]
+    LOG.debug("уведомление: %s", cmd)
+    res = runner(cmd, capture_output=True, text=True)
+    action = (res.stdout or "").strip().splitlines()[-1:] or [""]
+    LOG.info("уведомление: ответ %r (код %s)", action[0], res.returncode)
+    return action[0] if action[0] in ("restore", "dismiss") else None
+
+
+def notify_result(text: str, runner=subprocess.run) -> None:
+    exe = shutil.which("notify-send")
+    if exe:
+        runner([exe, "--app-name=claude-tabs", "--icon=utilities-terminal", "Вкладки Claude Code", text],
+               capture_output=True, text=True)

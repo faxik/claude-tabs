@@ -24,8 +24,8 @@ from .store import Store, choose, is_resolved, restorable
 STATUS_RU = {"busy": "была занята работой", "idle": "ждала ввода", "waiting": "ждала ответа",
              "moving": "переходила в другой терминал"}
 # Сколько ждать restore.lock: перенос (claude-tabs take) держит его, пока
-# закрывается прежняя копия сессии, то есть до 30 секунд.
-LOCK_WAIT = 45
+# закрывается прежняя копия сессии: до 30 секунд, и ещё до 13 на отметки и tmux.
+LOCK_WAIT = 60
 
 
 def _status(tab: dict) -> str:
@@ -53,9 +53,10 @@ def _live_ids(paths: Paths, proc: ProcFS) -> set[str]:
     return Sessions(paths, proc).open_ids()
 
 
-def _observe(paths: Paths, proc: ProcFS) -> dict:
+def _observe(paths: Paths, proc: ProcFS, look: Sessions | None = None) -> dict:
     """Что открыто сейчас; забранные в другой терминал сессии — в своих прежних вкладках."""
-    return observe(KonsoleBus(), proc, paths.sessions_dir, guests=Sessions(paths, proc).guests())
+    look = look or Sessions(paths, proc)
+    return observe(KonsoleBus(), proc, paths.sessions_dir, guests=look.guests())
 
 
 def _annotate(snap: dict, proc: ProcFS, paths: Paths, rules=None):
@@ -99,8 +100,9 @@ def cmd_save(args, paths: Paths) -> int:
         return 0
     try:
         proc = ProcFS()
+        look = Sessions(paths, proc)
         try:
-            snap = _observe(paths, proc)
+            snap = _observe(paths, proc, look)
         except DBusError as exc:
             LOG.warning("снимок не записан: %s", exc)
             return 2
@@ -108,14 +110,16 @@ def cmd_save(args, paths: Paths) -> int:
         store = Store(paths)
         entry, created = store.record(snap)
         try:
-            refresh_records(paths, proc, {t["session_id"] for t in claude_tabs(snap) if not t.get("away")})
+            refresh_records(paths, proc, {t["session_id"] for t in claude_tabs(snap) if not t.get("away")}, look=look)
         except OSError as exc:  # снимок уже записан; записи обновит следующий
             LOG.warning("записи переноса не обновлены: %s", exc)
         n_claude = len(entry.claude_tabs())
         msg = (f"снимок {entry.id}: окон {entry.window_count()}, вкладок {entry.tab_count()}, "
                f"панелей {entry.pane_count()}, сессий Claude {n_claude}, вне Konsole {len(snap['outside'])}")
         pin = store.pinned()
-        if pin and pin.boot_id != snap["boot_id"] and not restorable(pin.entry, _live_ids(paths, proc)):
+        # Снять закрепление можно, только когда его сессии действительно работают:
+        # застрявшая на запуске (в пути) ещё может не открыться.
+        if pin and pin.boot_id != snap["boot_id"] and not restorable(pin.entry, {s.session_id for s in look.live}):
             store.unpin(f"после перезагрузки все сессии закреплённого снимка {pin.entry.id} снова работают")
         if created:
             LOG.info("новый состав — %s", msg)

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from .common import LOG, FileLock, Paths, fit, plain, short_path, text_width
 from .konsole import DBusError
-from .procfs import ClaudeSession, ProcFS, looks_like_claude
+from .procfs import ClaudeSession, ProcFS
 from .restore import SESSION_ID_RE, claude_binary, start_claude
 from .sessions import ClaimError, Record, Sessions, claim_session, save_record
 from .snapshot import assign_sessions, observe, split_flags
@@ -67,6 +67,7 @@ class Row:
     away: bool = False
     window_name: str = ""
     title: str = ""          # заголовок прежней вкладки, чтобы показывать его, пока сессия не там
+    start: str | None = None  # время старта процесса: номер мог достаться другому
 
     @property
     def label(self) -> str:
@@ -101,21 +102,11 @@ def classify(session: ClaudeSession, look: Sessions) -> str:
 
 def state_of(session_id: str, look: Sessions) -> tuple[str, ClaudeSession | None]:
     copies = [s for s in look.live if s.session_id == session_id]
-    if len(copies) > 1:
+    if len(copies) > 1 or (copies and look.started(session_id)):   # вторая копия уже запускается
         return "double", None
     if copies:
         return classify(copies[0], look), copies[0]
     return ("moving" if session_id in look.moving() else "closed"), None
-
-
-def top_claude(session: ClaudeSession, look: Sessions) -> int:
-    """Самый верхний процесс этого Claude: над ним бывает обёртка."""
-    top = session.pid
-    for pid in look.ancestors(session.pid)[1:]:
-        if not looks_like_claude(look.proc.cmdline(pid)):
-            break
-        top = pid
-    return top
 
 
 def tab_label(title: str, cwd: str) -> str:
@@ -136,7 +127,9 @@ def _row(session_id: str, look: Sessions, tab: str, name: str | None, cwd: str, 
     row = Row(session_id, tab, name, state, cwd, session=session, away=away, window_name=tab if custom else name,
               title=plain(title))
     if session:
-        row.flags, row.lost = split_flags(look.proc.cmdline(top_claude(session, look)), session.cwd)
+        row.flags, row.lost = split_flags(look.proc.cmdline(look.top_claude(session)), session.cwd)
+        st = look.proc.stat(session.pid)
+        row.start = st.start if st else None
     elif session_id in look.records:
         row.flags = list(look.records[session_id].flags)
     return row
@@ -169,6 +162,11 @@ def survey(paths: Paths, proc: ProcFS, bus, my_pid: int | None = None) -> Survey
             in_tab = snap is None and look.place_of(s) is not None   # Konsole молчит, но вкладка видна по процессам
             tab = plain(title) or ("(вкладка Konsole)" if in_tab else "(вне Konsole)")
             rows[s.session_id] = _row(s.session_id, look, tab, s.name, s.cwd, away=bool(rec), title=title)
+    for sid in look.moving():
+        rec = look.records.get(sid)
+        if rec and sid not in rows:   # закрывается или запускается: показать, почему её нельзя забрать
+            tab = plain(rec.title) or ("(вкладка Konsole)" if rec.place else "(вне Konsole)")
+            rows[sid] = _row(sid, look, tab, rec.name, rec.cwd, title=rec.title)
     for rec in look.closed():
         if rec.session_id not in rows:
             tab = plain(rec.title) or ("(вкладка Konsole)" if rec.place else "(вне Konsole)")
@@ -276,7 +274,7 @@ def preflight(row: Row) -> None:
     try:
         os.chdir(row.cwd)
     except OSError as exc:
-        raise Refused(f"не перейти в папку сессии {short_path(row.cwd)}: {exc.strerror}") from exc
+        raise Refused(f"не перейти в папку сессии {plain(short_path(row.cwd))}: {exc.strerror}") from exc
 
 
 def _recheck(row: Row, look: Sessions) -> ClaudeSession | None:
@@ -284,7 +282,9 @@ def _recheck(row: Row, look: Sessions) -> ClaudeSession | None:
     state, session = state_of(row.session_id, look)
     if STATES[state].refusal:
         raise Refused(STATES[state].refusal)
-    same = (session.pid if session else None) == (row.session.pid if row.session else None)
+    now = look.proc.stat(session.pid) if session else None
+    same = ((session.pid, now.start if now else None) if session else None) == (
+        (row.session.pid, row.start) if row.session else None)
     if not same or (state != row.state and state != "free"):
         raise Refused(f"пока вы выбирали, она изменилась (сейчас: {STATES[state].label}). Запустите claude-tabs take ещё раз.")
     return session
@@ -293,13 +293,15 @@ def _recheck(row: Row, look: Sessions) -> ClaudeSession | None:
 def _stop(row: Row, paths: Paths, proc: ProcFS, look: Sessions, session: ClaudeSession, wait: float, terminate, sleep,
           out) -> int | None:
     """Закрыть прежнюю копию и дождаться её конца. Возвращает её терминал на вывод."""
-    top = top_claude(session, look)
+    chain = look.claude_chain(session)
     starts = {}
-    for pid in {top, session.pid}:
+    for pid in chain:
         st = proc.stat(pid)
         if st:
             starts[pid] = st.start
-    holder = claim_session(paths, row.session_id, proc, my_pid=top)
+    # Отметка — на сам процесс сессии: это он пишет журнал, и пока он жив,
+    # сессия «в пути», даже если обёртка над ним уже завершилась.
+    holder = claim_session(paths, row.session_id, proc, my_pid=session.pid, replace=set(chain))
     if holder is not None:
         raise Refused(f"её держит другой процесс ({holder})")
     terminal = open_terminal(proc, session.pid)
@@ -339,6 +341,16 @@ def _notify_terminal(terminal: int | None) -> None:
         os.close(terminal)
 
 
+def _nobody_else(paths: Paths, proc: ProcFS, sid: str) -> None:
+    """Последняя проверка перед запуском: отметка теперь наша, в реестре сессии
+    нет, и никакой Claude с ней в командной строке не запускается."""
+    if claim_session(paths, sid, proc) is not None:
+        raise Refused("её уже открывает другой терминал или восстановление вкладок")
+    look = Sessions(paths, proc)
+    if sid in {s.session_id for s in look.live} or look.started(sid):
+        raise Refused("её уже открыли в другом терминале")
+
+
 def transfer(paths: Paths, row: Row, proc: ProcFS, *, out=sys.stdout, execvp=os.execvp, terminate=send_term,
              sleep=time.sleep, wait: float = EXIT_WAIT, rename=name_tmux_window) -> int:
     """Закрыть сессию там и продолжить здесь. Возвращается, только если не вышло."""
@@ -347,32 +359,36 @@ def transfer(paths: Paths, row: Row, proc: ProcFS, *, out=sys.stdout, execvp=os.
     if not lock.acquire(timeout=LOCK_WAIT):
         raise Refused("сейчас идёт восстановление вкладок или другой перенос; повторите через минуту")
     # Остановленная по Ctrl+Z команда держала бы блокировку, и снимки встали бы.
+    # Обычная обработка возвращается в последний миг перед заменой на claude.
     stop_key = signal.signal(signal.SIGTSTP, signal.SIG_IGN)
+    terminal = None
     try:
         look = Sessions(paths, proc)
         session = _recheck(row, look)
         rec = look.record_of(session) if session else look.records.get(row.session_id)
         now = time.time()
-        save_record(paths, Record(session_id=row.session_id, cwd=row.cwd, flags=row.flags, name=row.name,
-                                  title=row.title,
-                                  seen=now if session or not rec else rec.seen, taken_at=now,
-                                  place=look.place_of(session) if session else rec.place if rec else None))
-        terminal = _stop(row, paths, proc, look, session, wait, terminate, sleep, out) if session else None
-        holder = claim_session(paths, row.session_id, proc)
-        if holder is None and row.session_id in {s.session_id for s in Sessions(paths, proc).live}:
-            holder = -1
-        if holder is not None:
-            if terminal is not None:
-                os.close(terminal)
-            raise Refused("её уже открыли в другом терминале")
+        try:
+            save_record(paths, Record(session_id=row.session_id, cwd=row.cwd, flags=row.flags, name=row.name,
+                                      title=row.title,
+                                      seen=now if session or not rec else rec.seen, taken_at=now,
+                                      place=look.place_of(session) if session else rec.place if rec else None),
+                        drop=(rec.session_id,) if rec and rec.session_id != row.session_id else ())
+        except OSError as exc:
+            raise Refused(f"не удалось записать, где её место ({exc}); сессия не тронута") from exc
+        if session:
+            terminal = _stop(row, paths, proc, look, session, wait, terminate, sleep, out)
         _notify_terminal(terminal)
+        terminal = None
         rename(row.window_name)
-        signal.signal(signal.SIGTSTP, stop_key)
+        _nobody_else(paths, proc, row.session_id)
         # Блокировка снимается самой заменой процесса: её дескриптор не наследуется.
-        return start_claude(row.session_id, row.flags, row.cwd, row.name, out=out, execvp=execvp)
+        return start_claude(row.session_id, row.flags, row.cwd, row.name, out=out, execvp=execvp,
+                            before_exec=lambda: signal.signal(signal.SIGTSTP, stop_key))
     except ClaimError as exc:
         raise Refused(str(exc)) from exc
     finally:
+        if terminal is not None:
+            os.close(terminal)
         signal.signal(signal.SIGTSTP, stop_key)
         lock.release()
 
@@ -397,7 +413,10 @@ def run(paths: Paths, proc: ProcFS, bus, *, ask=input, out=sys.stdout, env=None,
         print("Открытую дважды забрать нельзя: сначала закройте одну копию.", file=out)
     if not choices:
         return 1
-    answer = ask("Какую забрать? (Enter — никакую) ").strip()
+    try:
+        answer = ask("Какую забрать? (Enter — никакую) ").strip()
+    except EOFError:
+        answer = ""
     if not answer:
         return 0
     if not re.fullmatch(r"[0-9]{1,4}", answer) or not 1 <= int(answer) <= len(choices):
@@ -413,7 +432,11 @@ def run(paths: Paths, proc: ProcFS, bus, *, ask=input, out=sys.stdout, env=None,
             warnings.append(f"Не переносятся ключи запуска: {', '.join(plain(x) for x in row.lost)}. Здесь она продолжит без них.")
         if warnings:
             print("\n".join(warnings), file=out)
-            if not _yes("Всё равно забрать? [д/Н] ", ask):
+            try:
+                agreed = _yes("Всё равно забрать? [д/Н] ", ask)
+            except EOFError:
+                agreed = False
+            if not agreed:
                 print("Отменено, сессия не тронута.", file=out)
                 return 1
         return transfer(paths, row, proc, out=out, **how)

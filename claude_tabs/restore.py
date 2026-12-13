@@ -466,14 +466,18 @@ def claude_binary() -> str:
     return os.environ.get("CLAUDE_TABS_CLAUDE_BIN") or "claude"
 
 
-def start_claude(sid: str, flags: list[str], cwd: str, label: str, out=sys.stdout, execvp=os.execvp) -> int:
+def start_claude(sid: str, flags: list[str], cwd: str, label: str, out=sys.stdout, execvp=os.execvp,
+                 before_exec=None) -> int:
     """Заменить себя на «claude --resume …» в папке сессии. Возвращается,
-    только если запустить не удалось. Отметку запуска ставит вызывающий."""
+    только если запустить не удалось. Отметку запуска ставит вызывающий;
+    before_exec вызывается последним, перед самой заменой."""
     argv = [claude_binary(), "--resume", sid, *flags]
     print(f"claude-tabs: возобновляю «{label}» в {plain(short_path(cwd))}", file=out, flush=True)
     LOG.info("запускаю %s в %s", " ".join(shlex.quote(a) for a in argv), cwd)
     try:
         os.chdir(cwd)
+        if before_exec:
+            before_exec()
         execvp(argv[0], argv)
     except OSError as exc:
         LOG.error("не удалось запустить %s в %s: %s", argv[0], cwd, exc)

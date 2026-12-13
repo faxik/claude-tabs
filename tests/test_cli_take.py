@@ -1,0 +1,56 @@
+"""Связь take с остальной программой: снимок, восстановление, закрепление."""
+import types
+from unittest import mock
+
+from claude_tabs import cli
+from claude_tabs.procfs import ProcFS
+from claude_tabs.sessions import claim_session, read_records
+from claude_tabs.store import Store
+from tests.test_mapping import tab
+from tests.test_sessions import Base
+from tests.test_store import snap
+from tests.test_take import Bus
+
+
+class CliTakeTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.patches = [mock.patch.object(cli, "ProcFS", lambda: ProcFS(self.fs.proc)),
+                        mock.patch.object(cli, "KonsoleBus", lambda: Bus([tab("1", 100)])),
+                        mock.patch.object(cli, "_system_stopping", lambda: False),
+                        mock.patch.object(ProcFS, "boot_id", lambda self: "boot-now")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        super().tearDown()
+
+    def save(self):
+        self.assertEqual(cli.cmd_save(types.SimpleNamespace(quiet=True), self.paths), 0)
+        return max(Store(self.paths).entries(), key=lambda e: e.last_seen)
+
+    def test_save_keeps_taken_session_in_its_tab_and_refreshes_its_record(self):
+        self.record()
+        self.fs.process(301, 1, ["claude", "--resume", "S", "--model", "opus"], start=5)
+        self.fs.session(301, "S", start=5, cwd="/w", name="Новое имя")
+        entry = self.save()
+        panes = entry.claude_tabs()
+        self.assertEqual([(p["session_id"], p.get("away")) for p in panes], [("S", True)])
+        self.assertEqual(read_records(self.paths)["S"].name, "Новое имя")
+
+    def test_moving_session_counts_as_open_for_restore(self):
+        self.fs.process(300, 1, ["claude", "--resume", "S"], start=5)
+        self.assertIn("S", cli._live_ids(self.paths, self.proc))
+
+    def test_pin_is_kept_while_its_session_is_only_starting(self):
+        store = Store(self.paths)
+        entry, _ = store.record(snap([["x"]], "old-boot", 10))
+        store.pin(entry, "old-boot")
+        self.fs.process(300, 100, ["claude", "--resume", "x"], start=5)          # ждёт ответа о доверии к папке
+        self.save()
+        self.assertIsNotNone(Store(self.paths).pinned())
+        self.fs.session(300, "x", start=5)
+        self.save()
+        self.assertIsNone(Store(self.paths).pinned())

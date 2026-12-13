@@ -76,7 +76,7 @@ class TakeBase(Base):
         self.fs.kill(pid)
         return True
 
-    def move(self, row, terminate=None, wait=5.0, execvp=None):
+    def move(self, row, terminate=None, wait=5.0, execvp=None, rename=None):
         self.out = io.StringIO()
 
         def execute(name, argv):
@@ -84,7 +84,7 @@ class TakeBase(Base):
             self.log.append(("exec", argv[1:], os.getcwd(), live))
         return take.transfer(self.paths, row, self.proc, out=self.out, execvp=execvp or execute,
                              terminate=terminate or self.terminate, sleep=lambda s: None, wait=wait,
-                             rename=lambda n: self.log.append(("tmux", n)))
+                             rename=rename or (lambda n: self.log.append(("tmux", n))))
 
 
 class StateTest(TakeBase):
@@ -106,6 +106,17 @@ class StateTest(TakeBase):
     def test_only_free_and_closed_go_without_a_question(self):
         self.assertEqual({k for k, s in take.STATES.items() if not s.loss and not s.refusal}, {"free", "closed"})
         self.assertEqual({k for k, s in take.STATES.items() if s.refusal}, {"suspended", "moving", "double"})
+
+    def test_copy_starting_next_to_a_running_one_is_double(self):
+        self.claude(201, "S")
+        self.fs.process(500, 1, ["claude", "--resume", "S"], start=500)
+        self.assertEqual(self.row().state, "double")
+
+    def test_moving_session_is_listed_without_konsole(self):
+        self.record(sid="S")
+        self.fs.process(400, 1, ["python3", "claude-tabs", "take"], start=400)
+        claim_session(self.paths, "S", self.proc, my_pid=400)
+        self.assertEqual([(r.session_id, r.state) for r in self.survey(bus=None).rows], [("S", "moving")])
 
     def test_double_has_no_number(self):
         self.claude(201, "S")
@@ -238,9 +249,9 @@ class TransferTest(TakeBase):
         row = self.row()
         real = claim_session
 
-        def claim(paths, sid, proc, my_pid=None):
+        def claim(paths, sid, proc, my_pid=None, **kw):
             self.fs.session(201, "S", start=201, cwd=str(self.work), status="busy")
-            return real(paths, sid, proc, my_pid=my_pid)
+            return real(paths, sid, proc, my_pid=my_pid, **kw)
         with mock.patch.object(take, "claim_session", claim), self.assertRaises(take.Refused):
             self.move(row)
         self.assertEqual(self.log, [])
@@ -263,6 +274,79 @@ class TransferTest(TakeBase):
             return True
         with self.assertRaises(take.Refused):
             self.move(self.row(), terminate=sneaky)
+        self.assertNotIn("exec", [e[0] for e in self.log])
+
+    def test_copy_started_by_hand_before_it_reaches_the_registry_is_a_refusal(self):
+        """Claude, ждущий ответа о доверии к папке, не виден в реестре 15 с и больше."""
+        self.claude(201, "S")
+
+        def by_hand(name):
+            self.fs.process(500, 1, ["claude", "--resume", "S"], start=500)
+        with self.assertRaises(take.Refused):
+            self.move(self.row(), rename=by_hand)
+        self.assertNotIn("exec", [e[0] for e in self.log])
+
+    def test_restore_mark_after_the_stop_is_a_refusal(self):
+        """Восстановление вкладок ставит отметку раньше, чем Claude попадает в реестр."""
+        self.claude(201, "S")
+
+        def restore_starts(pid, start, proc):
+            self.fs.kill(pid)
+            self.fs.process(450, 100, ["python3", "claude-tabs-tab"], start=450)
+            claim_session(self.paths, "S", self.proc, my_pid=450)
+            return True
+        with self.assertRaises(take.Refused):
+            self.move(self.row(), terminate=restore_starts)
+        self.assertNotIn("exec", [e[0] for e in self.log])
+
+    def test_reused_process_number_is_a_refusal(self):
+        self.claude(201, "S")
+        row = self.row()
+        self.fs.kill(201)
+        self.fs.process(201, 100, ["claude", "--model", "opus"], start=777, cwd=str(self.work))
+        self.fs.session(201, "S", start=777, cwd=str(self.work))
+        with self.assertRaises(take.Refused):
+            self.move(row)
+        self.assertEqual(self.log, [])
+
+    def test_mark_is_on_the_session_process_not_its_wrapper(self):
+        """Если обёртка завершится раньше, сессия остаётся «в пути», пока жив сам Claude."""
+        self.fs.process(200, 100, ["claude", "--model", "sonnet"], start=200)
+        self.claude(201, "S", parent=200, argv=("/x/claude/versions/2.1.346",))
+
+        def wrapper_dies_first(pid, start, proc):
+            self.fs.kill(200)
+            (self.fs.sessions / "201.json").unlink()
+            return True
+        with self.assertRaises(take.Refused):
+            self.move(self.row(), terminate=wrapper_dies_first, wait=0)
+        self.assertEqual(self.row().state, "moving")
+
+    def test_ctrl_z_stays_ignored_until_the_very_exec(self):
+        self.claude(201, "S")
+        seen = []
+
+        class Out(io.StringIO):
+            def write(self, s):
+                seen.append(signal.getsignal(signal.SIGTSTP))
+                return super().write(s)
+        take.transfer(self.paths, self.row(), self.proc, out=Out(), execvp=lambda *a: None, terminate=self.terminate,
+                      sleep=lambda s: None, rename=lambda n: None)
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {signal.SIG_IGN})
+
+    def test_record_under_the_old_id_is_replaced(self):
+        self.record(sid="S")
+        self.claude(301, "NEW", parent=1)
+        claim_session(self.paths, "S", self.proc, my_pid=301)
+        self.move(self.row("NEW"))
+        self.assertEqual(list(read_records(self.paths)), ["NEW"])
+
+    def test_record_write_failure_is_a_refusal_before_the_signal(self):
+        self.claude(201, "S")
+        with mock.patch.object(take, "save_record", side_effect=PermissionError("нельзя")), \
+                self.assertRaises(take.Refused):
+            self.move(self.row())
         self.assertEqual(self.log, [])
 
     def test_closed_session_opened_by_hand_is_a_refusal(self):
@@ -392,6 +476,24 @@ class DialogTest(TakeBase):
         self.assertEqual(self.run_take("1", "н"), 1)
         self.assertEqual(self.log, [])
         self.assertNotIn("секрет", self.out.getvalue())
+
+    def test_ctrl_d_takes_nothing(self):
+        self.claude(201, "S", status="busy")
+
+        def eof(q):
+            raise EOFError
+        for answers in ([eof], ["1", eof]):
+            seq = list(answers)
+            ask = lambda q: seq.pop(0)(q) if callable(seq[0]) else seq.pop(0)
+            with mock.patch.object(take, "transfer", lambda *a, **k: self.log.append("moved") or 0):
+                take.run(self.paths, self.proc, Bus([tab("1", 100)]), ask=ask, out=io.StringIO(), env={})
+        self.assertEqual(self.log, [])
+
+    def test_prompt_starting_with_a_dash_is_not_a_lost_flag(self):
+        self.claude(201, "S", argv=("claude", "--model", "opus", "-fix this please"))
+        self.assertEqual(self.run_take("1"), 0)
+        self.assertEqual((self.log, len(self.asked)), (["S"], 1))
+        self.assertNotIn("fix", self.out.getvalue())
 
     def test_suspended_is_refused_without_a_question(self):
         self.claude(201, "S", state="T")

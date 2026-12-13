@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,7 @@ DROP_REQUIRED_VALUE = {"--session-id", "--name", "-n", "--system-prompt", "--app
                        "--json-schema", "--permission-prompt-tool", "--max-budget-usd", "--agents",
                        "--environment", "--plugin-url", "--remote-control-session-name-prefix"}
 # Выбор и имя сессии: при возобновлении их заменяет --resume, терять нечего.
+OPTION_RE = re.compile(r"--?[A-Za-z][\w-]*")   # имя ключа, а не текст запроса, начатый с «-»
 SESSION_FLAGS = {"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--name", "-n"}
 DROP_OPTIONAL_VALUE = {"--resume", "-r", "--worktree", "-w", "--from-pr", "--teleport", "--cloud",
                        "--remote-control", "--debug"}
@@ -94,7 +96,7 @@ def split_flags(argv: list[str], cwd: str) -> tuple[list[str], list[str]]:
             else:
                 out.extend([name, values[0]])
             continue
-        if name.startswith("-") and name not in SESSION_FLAGS and name not in lost:
+        if OPTION_RE.fullmatch(name) and name not in SESSION_FLAGS and name not in lost:
             lost.append(name)
         if inline is None and name in DROP_REQUIRED_VALUE:
             i += 2  # флаг и его значение, каким бы оно ни было
@@ -192,7 +194,7 @@ def _claude_tab(cand: Candidate, tab: dict, proc: ProcFS, extra: bool) -> dict:
         "shell_cwd": proc.cwd(tab["shell_pid"]),
         "name": s.name,
         "status": s.status,
-        "title": (guest.title or title) if guest else title,
+        "title": guest.title if guest else title,
         "title_format": None if extra else tab.get("title_format"),
         "profile": tab.get("profile", ""),
         "flags": flags,
@@ -228,7 +230,7 @@ def _shell_tab(tab: dict, proc: ProcFS) -> dict:
 
 
 def _seat_guests(by_tab: dict[int, list[Candidate]], outside: list[ClaudeSession], tab_pids: set[int],
-                 guests) -> list[ClaudeSession]:
+                 guests, proc: ProcFS, ppid: dict[int, int]) -> list[ClaudeSession]:
     """Посадить забранные сессии в их прежние вкладки. Возвращает тех, кто
     остался вне Konsole. Сессия, уже привязанная к вкладке по процессам, сидит
     там, где живёт, — её запись ни на что не влияет."""
@@ -241,7 +243,11 @@ def _seat_guests(by_tab: dict[int, list[Candidate]], outside: list[ClaudeSession
         session = next((s for s in outside if s.session_id == sid), g.session)
         outside = [s for s in outside if s.session_id != sid]
         LOG.debug("привязка: сессия %s забрана в другой терминал, её место — вкладка с процессом %s", sid, g.shell_pid)
-        by_tab.setdefault(g.shell_pid, []).append(Candidate(session, [], g.shell_pid, guest=g))
+        # Цепочка — сам Claude и обёртки над ним: флаги бывают у обёртки.
+        chain = [session.pid]
+        while ppid.get(chain[-1], 0) > 1 and looks_like_claude(proc.cmdline(ppid[chain[-1]])):
+            chain.append(ppid[chain[-1]])
+        by_tab.setdefault(g.shell_pid, []).append(Candidate(session, chain, g.shell_pid, guest=g))
     return outside
 
 
@@ -249,7 +255,7 @@ def build_snapshot(raw_windows: list[dict], live: list[ClaudeSession], proc: Pro
                    ppid: dict[int, int], boot_id: str, now: float, guests=()) -> dict:
     tab_pids = {t["shell_pid"] for w in raw_windows for t in w["tabs"]}
     by_tab, outside = assign_sessions(live, tab_pids, ppid)
-    outside = _seat_guests(by_tab, outside, tab_pids, guests)
+    outside = _seat_guests(by_tab, outside, tab_pids, guests, proc, ppid)
     windows = []
     for w in raw_windows:
         tabs: list[dict] = []

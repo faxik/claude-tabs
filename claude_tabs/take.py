@@ -377,8 +377,8 @@ def transfer(paths: Paths, row: Row, proc: ProcFS, *, out=sys.stdout, execvp=os.
             raise Refused(f"не удалось записать, где её место ({exc}); сессия не тронута") from exc
         if session:
             terminal = _stop(row, paths, proc, look, session, wait, terminate, sleep, out)
-        _notify_terminal(terminal)
-        terminal = None
+        fd, terminal = terminal, None      # дальше дескриптор закрывает _notify_terminal
+        _notify_terminal(fd)
         rename(row.window_name)
         _nobody_else(paths, proc, row.session_id)
         # Блокировка снимается самой заменой процесса: её дескриптор не наследуется.

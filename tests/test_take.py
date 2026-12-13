@@ -335,6 +335,18 @@ class TransferTest(TakeBase):
         self.assertTrue(seen)
         self.assertEqual(set(seen), {signal.SIG_IGN})
 
+    def test_ctrl_c_while_writing_the_notice_keeps_the_interrupt(self):
+        self.claude(201, "S")
+
+        def interrupted(fd):
+            os.close(fd)
+            raise KeyboardInterrupt
+        with mock.patch.object(take, "open_terminal", lambda proc, pid: os.open(os.devnull, os.O_WRONLY)), \
+                mock.patch.object(take, "_notify_terminal", interrupted), self.assertRaises(KeyboardInterrupt):
+            self.move(self.row())
+        self.assertTrue(FileLock(self.paths.restore_lock).acquire())
+        self.assertNotEqual(signal.getsignal(signal.SIGTSTP), signal.SIG_IGN)
+
     def test_record_under_the_old_id_is_replaced(self):
         self.record(sid="S")
         self.claude(301, "NEW", parent=1)

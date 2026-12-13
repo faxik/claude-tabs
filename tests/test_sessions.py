@@ -132,6 +132,41 @@ class StateTest(Base):
         self.fs.session(300, "S", start=5)
         self.assertEqual(self.look().moving(), {"T": 301})
 
+    def test_values_and_prompt_text_do_not_name_a_session(self):
+        self.fs.process(300, 1, ["claude", "--system-prompt", "--resume=T", "--resume", "S"], start=5)
+        self.fs.process(301, 1, ["claude", "--", "--resume=U"], start=5)
+        self.fs.process(302, 1, ["claude", "--resume", "V", "--fork-session"], start=5)   # новая сессия, не V
+        self.fs.process(303, 1, ["claude", "--resume", "W", "--append-system-prompt", "--resume=Z"], start=5)
+        self.assertEqual(self.look().moving(), {"S": 300, "W": 303})
+
+    def test_copy_opened_by_name_is_moving(self):
+        self.record(sid="S")                                                       # название «Почта»
+        self.fs.process(300, 1, ["claude", "--resume", "Почта"], start=5)
+        self.assertEqual(self.look().moving().get("S"), 300)
+
+    def test_script_launcher_holds_the_first_claude_below_it(self):
+        """Запуск через свой скрипт: bash → timeout → claude; после /clear запись идёт за ним."""
+        self.record()
+        self.fs.process(200, 1, ["/bin/bash", "/home/u/bin/my-claude"], start=5)
+        claim_session(self.paths, "S", self.proc, my_pid=200)
+        self.fs.process(201, 200, ["timeout", "8h", "claude"], start=6)
+        self.fs.process(202, 201, ["claude"], start=7)
+        self.fs.session(202, "NEW", start=7)
+        look = self.look()
+        self.assertEqual((look.moving(), look.record_of(look.live[0]).session_id), ({}, "S"))
+
+    def test_script_launcher_does_not_hold_a_nested_claude(self):
+        self.record()
+        self.fs.process(200, 1, ["/bin/bash", "/home/u/bin/my-claude"], start=5)
+        claim_session(self.paths, "S", self.proc, my_pid=200)
+        self.fs.process(201, 200, ["claude"], start=6)                              # сама сессия, закрывается
+        self.fs.process(202, 201, ["/usr/bin/zsh", "-c", "claude -p"], start=7)
+        self.fs.process(203, 202, ["claude", "-p", "x"], start=8)
+        self.fs.session(203, "INNER", start=8)
+        look = self.look()
+        self.assertEqual(look.moving(), {"S": 200})
+        self.assertIsNone(look.record_of(look.live[0]))
+
     def test_argv_of_a_running_session_after_clear_is_not_moving(self):
         self.fs.process(300, 1, ["claude", "--resume", "S"], start=5)
         self.fs.session(300, "NEW", start=5)

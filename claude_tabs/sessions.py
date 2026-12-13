@@ -145,6 +145,8 @@ def _keep_damaged(paths: Paths) -> None:
         pass
     aside = paths.taken_file.with_name(f"{paths.taken_file.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}")
     shutil.copy2(paths.taken_file, aside)
+    with open(aside, "rb") as fh:     # копия должна пережить сбой питания раньше, чем файл заменят
+        os.fsync(fh.fileno())
     LOG.warning("записи переноса: файл %s повреждён, его копия отложена в %s", paths.taken_file, aside)
 
 
@@ -166,14 +168,31 @@ SESSION_ARGS = ("--resume", "-r", "--session-id")
 
 
 def named_session(argv: list[str]) -> str | None:
-    """Сессия, названная в командной строке Claude (--resume ID и подобные)."""
-    for i, arg in enumerate(argv[1:], 1):
-        name, eq, value = arg.partition("=")
+    """Сессия, названная в командной строке Claude (--resume ID или название).
+    Значения других ключей и текст запроса после «--» сессию не называют;
+    --fork-session открывает новую сессию, а не эту."""
+    from .snapshot import DROP_REQUIRED_VALUE, VALUE_FLAGS, VARIADIC_FLAGS   # snapshot зависит от этого модуля
+    found, i = None, 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            break
+        if arg == "--fork-session":
+            return None
+        name, eq, value = arg.partition("=") if arg.startswith("--") else (arg, "", "")
         if name in SESSION_ARGS:
             if eq:
-                return value or None
-            return argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else None
-    return None
+                found = value or found
+            elif i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                found = argv[i + 1]
+                i += 1
+        elif not eq and name in VALUE_FLAGS | DROP_REQUIRED_VALUE:
+            i += 1                                       # значение ключа, даже если похоже на ключ
+        elif not eq and name in VARIADIC_FLAGS:
+            while i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                i += 1
+        i += 1
+    return found
 
 
 class Sessions:
@@ -214,14 +233,20 @@ class Sessions:
         она попадает не сразу, а пока ждёт ответа о доверии к папке — не меньше
         15 секунд (замерено). Обёртка над работающей сессией сюда не входит."""
         registered = {s.pid for s in self.live}
+        # Claude открывает сессию и по названию: название — это все сессии с ним.
+        by_name: dict[str, set[str]] = {}
+        for sid, name in [(s.session_id, s.name) for s in self.live] + [(r.session_id, r.name) for r in self.records.values()]:
+            if name:
+                by_name.setdefault(name, set()).add(sid)
         out: dict[str, list[int]] = {}
         for pid in self.ppid:
             if pid in registered:
                 continue
             argv = self.proc.cmdline(pid)
-            sid = named_session(argv) if looks_like_claude(argv) else None
-            if sid and self._held_by(pid) is None:
-                out.setdefault(sid, []).append(pid)
+            named = named_session(argv) if looks_like_claude(argv) else None
+            if named and self._held_by(pid) is None:
+                for sid in sorted(by_name.get(named, set()) | {named}):
+                    out.setdefault(sid, []).append(pid)
         return out
 
     def started(self, sid: str) -> list[int]:
@@ -250,17 +275,21 @@ class Sessions:
         return chain
 
     def _held_by(self, holder: int | None) -> ClaudeSession | None:
-        """Сессия, которую держит процесс: он сам или Claude под ним, если между
-        ними только процессы Claude (обёртка). Claude, запущенный командой
-        сессии (под оболочкой), — другая, вложенная сессия, а не эта."""
+        """Сессия, которую держит процесс: он сам; если держатель — Claude, то
+        Claude под ним через одни обёртки Claude; если держатель — запускающий
+        скрипт, то первый Claude под ним (между ними бывает, например, timeout).
+        Claude, запущенный командой сессии (под её оболочкой), — другая сессия."""
         if holder is None:
             return None
+        holder_is_claude = looks_like_claude(self.proc.cmdline(holder))
         found = []
         for s in self.live:
             chain = self.ancestors(s.pid)
             if holder in chain:
                 i = chain.index(holder)
-                if all(looks_like_claude(self.proc.cmdline(p)) for p in chain[1:i]):
+                between = [looks_like_claude(self.proc.cmdline(p)) for p in chain[1:i]]
+                # Под Claude — только его обёртки; под запускающим скриптом — первый Claude.
+                if all(between) if holder_is_claude else not any(between):
                     found.append((i, s))
         return min(found, key=lambda x: x[0])[1] if found else None
 

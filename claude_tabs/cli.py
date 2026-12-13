@@ -9,18 +9,23 @@ import sys
 import time
 
 from . import __version__
-from .common import (LOG, FileLock, Paths, debug_requested, fmt_time, plural, setup_logging,
+from .common import (LOG, FileLock, Paths, debug_requested, fmt_time, plain, plural, setup_logging,
                      short_path)
 from .konsole import DBusError, KonsoleBus
-from .procfs import ProcFS, live_sessions
+from .procfs import ProcFS
 from .programs import EXAMPLE, annotate, load_rules, program_line, read_machine_id
 from .restore import (build_plan, launch, manual_command, plan_claude_tabs, program_argv, run_tab,
                       settle_check, tab_dir, verify)
 from .layout import leaves
+from .sessions import Sessions, refresh_records
 from .snapshot import claude_tabs, observe, window_tabs
 from .store import Store, choose, is_resolved, restorable
 
-STATUS_RU = {"busy": "была занята работой", "idle": "ждала ввода", "waiting": "ждала ответа"}
+STATUS_RU = {"busy": "была занята работой", "idle": "ждала ввода", "waiting": "ждала ответа",
+             "moving": "переходила в другой терминал"}
+# Сколько ждать restore.lock: перенос (claude-tabs take) держит его, пока
+# закрывается прежняя копия сессии, то есть до 30 секунд.
+LOCK_WAIT = 45
 
 
 def _status(tab: dict) -> str:
@@ -43,7 +48,14 @@ def _system_stopping() -> bool:
 
 
 def _live_ids(paths: Paths, proc: ProcFS) -> set[str]:
-    return {s.session_id for s in live_sessions(paths.sessions_dir, proc)}
+    """Сессии, которые нельзя открывать второй раз: работающие и те, что как
+    раз закрываются или запускаются в другом терминале."""
+    return Sessions(paths, proc).open_ids()
+
+
+def _observe(paths: Paths, proc: ProcFS) -> dict:
+    """Что открыто сейчас; забранные в другой терминал сессии — в своих прежних вкладках."""
+    return observe(KonsoleBus(), proc, paths.sessions_dir, guests=Sessions(paths, proc).guests())
 
 
 def _annotate(snap: dict, proc: ProcFS, paths: Paths, rules=None):
@@ -88,13 +100,17 @@ def cmd_save(args, paths: Paths) -> int:
     try:
         proc = ProcFS()
         try:
-            snap = observe(KonsoleBus(), proc, paths.sessions_dir)
+            snap = _observe(paths, proc)
         except DBusError as exc:
             LOG.warning("снимок не записан: %s", exc)
             return 2
         _annotate(snap, proc, paths)
         store = Store(paths)
         entry, created = store.record(snap)
+        try:
+            refresh_records(paths, proc, {t["session_id"] for t in claude_tabs(snap) if not t.get("away")})
+        except OSError as exc:  # снимок уже записан; записи обновит следующий
+            LOG.warning("записи переноса не обновлены: %s", exc)
         n_claude = len(entry.claude_tabs())
         msg = (f"снимок {entry.id}: окон {entry.window_count()}, вкладок {entry.tab_count()}, "
                f"панелей {entry.pane_count()}, сессий Claude {n_claude}, вне Konsole {len(snap['outside'])}")
@@ -116,7 +132,7 @@ def cmd_save(args, paths: Paths) -> int:
 def cmd_probe(args, paths: Paths) -> int:
     proc = ProcFS()
     try:
-        snap = observe(KonsoleBus(), proc, paths.sessions_dir)
+        snap = _observe(paths, proc)
     except DBusError as exc:
         print(f"Не удалось опросить Konsole: {exc}", file=sys.stderr)
         return 2
@@ -130,14 +146,17 @@ def cmd_probe(args, paths: Paths) -> int:
 
 def _pane_lines(t: dict, live: set[str], commands: bool) -> list[str]:
     if t["kind"] == "claude":
-        state = "сейчас открыта" if t["session_id"] in live else "не открыта"
-        label = t.get("title") or t.get("name") or ""
+        state = "не открыта" if t["session_id"] not in live else (
+            "сейчас открыта в другом терминале" if t.get("away") else "сейчас открыта")
+        label = plain(t.get("title") or t.get("name") or "")
         flags = (" " + " ".join(t.get("flags", []))) if t.get("flags") else ""
         extra = " (вторая сессия той же панели)" if t.get("extra") else ""
         lines = [f"Claude «{label}»{extra} — {short_path(t['cwd'])}; {_status(t)}; {state}",
                  f"    сессия {t['session_id']}{flags}"]
         if commands:
-            lines.append(f"    вручную: {manual_command(t)}")
+            # Для работающей сессии claude --resume открыл бы вторую копию.
+            lines.append("    забрать в этот терминал: claude-tabs take" if t["session_id"] in live
+                         else f"    вручную: {manual_command(t)}")
         return lines
     prog = t.get("program")
     if prog:
@@ -186,10 +205,11 @@ def _print_snapshot(snap: dict, live: set[str], header: str, commands: bool = Fa
                 how = f"claude respawn {o.get('job_id') or o['session_id']}"
                 what = "фоновая сессия"
             else:
-                how = f"cd -- {shlex.quote(o['cwd'])} && claude --resume {o['session_id']}"
+                how = ("claude-tabs take" if o["session_id"] in live
+                       else f"cd -- {shlex.quote(o['cwd'])} && claude --resume {o['session_id']}")
                 what = f"сессия ({o.get('kind') or '?'})"
             state = "сейчас открыта" if o["session_id"] in live else "не открыта"
-            print(f"  • {what} «{o.get('name') or ''}» — {short_path(o['cwd'])}; {state}")
+            print(f"  • {what} «{plain(o.get('name'))}» — {short_path(o['cwd'])}; {state}")
             print(f"      {how}")
 
 
@@ -309,8 +329,12 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
     proc = ProcFS()
     store = Store(paths)
     lock = FileLock(paths.restore_lock)
-    if not dry_run and not lock.acquire(timeout=15):
-        print("Восстановление уже идёт в другом процессе.", file=sys.stderr)
+    if not dry_run and not lock.acquire(timeout=LOCK_WAIT):
+        print("Сейчас идёт другое восстановление или перенос сессии; повторите через минуту.", file=sys.stderr)
+        if from_prompt:
+            from .prompt import notify_result
+            notify_result("Вкладки не открыты: сейчас идёт другое восстановление или перенос сессии. "
+                          "Повторить: claude-tabs restore")
         return 1
     try:
         live = _live_ids(paths, proc)  # перепроверка уже под блокировкой
@@ -541,13 +565,13 @@ def cmd_pin(args, paths: Paths) -> int:
             print("Ничего не закреплено.")
         return 0
     lock = FileLock(paths.restore_lock)
-    if not lock.acquire(timeout=15):
-        print("Сейчас идёт восстановление или снимок; повторите через минуту.", file=sys.stderr)
+    if not lock.acquire(timeout=LOCK_WAIT):
+        print("Сейчас идёт восстановление, перенос сессии или снимок; повторите через минуту.", file=sys.stderr)
         return 1
     try:
         proc = ProcFS()
         try:
-            snap = observe(KonsoleBus(), proc, paths.sessions_dir)
+            snap = _observe(paths, proc)
         except DBusError as exc:
             print(f"Не удалось опросить Konsole, ничего не закреплено: {exc}", file=sys.stderr)
             return 2
@@ -599,7 +623,7 @@ def cmd_programs(args, paths: Paths) -> int:
                 print(f"      запуск: {shown}" + (f"; захват: {_show_template(r.capture)}" if r.capture else ""))
     proc = ProcFS()
     try:
-        snap = observe(KonsoleBus(), proc, paths.sessions_dir)
+        snap = _observe(paths, proc)
     except DBusError as exc:
         print(f"\nОткрытые панели не проверены: Konsole не ответил ({exc}).")
         return 0 if not rules.fatal else 1
@@ -626,6 +650,19 @@ def cmd_programs(args, paths: Paths) -> int:
         listed = ", ".join(f"{n} ({c})" if c > 1 else n for n, c in sorted(others.items()))
         print(f"  Без правил (вернутся пустой оболочкой): {listed}.")
     return 0 if not rules.fatal else 1
+
+
+def cmd_take(args, paths: Paths) -> int:
+    from . import take
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("claude-tabs take забирает сессию в тот терминал, где набран; здесь терминала нет.", file=sys.stderr)
+        return 1
+    try:
+        bus = KonsoleBus()
+    except DBusError as exc:
+        LOG.info("D-Bus недоступен: %s", exc)
+        bus = None
+    return take.run(paths, ProcFS(), bus)
 
 
 def cmd_run_tab(args, paths: Paths) -> int:
@@ -695,6 +732,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-programs", action="store_true",
                    help="не запускать программы из правил (ssh, vim, tmux…) — только оболочки")
     s.set_defaults(func=cmd_restore)
+
+    s = sub.add_parser("take", help="забрать работающую сессию Claude в этот терминал (например, по SSH) или вернуть обратно")
+    s.set_defaults(func=cmd_take)
 
     s = sub.add_parser("prompt", help="уведомление «восстановить?» (запускается при входе)")
     s.add_argument("--wait", type=float, default=0, help="подождать столько секунд перед проверкой")

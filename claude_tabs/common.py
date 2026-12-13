@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +61,11 @@ class Paths:
     def pinned_file(self) -> Path:
         """Снимок, закреплённый командой claude-tabs pin (полная копия записи)."""
         return self.state_dir / "pinned.json"
+
+    @property
+    def taken_file(self) -> Path:
+        """Сессии, забранные в другой терминал (claude-tabs take): место и как открыть."""
+        return self.state_dir / "taken.json"
 
     @property
     def attempts_file(self) -> Path:
@@ -251,6 +257,36 @@ def fmt_time(ts: float | None) -> str:
     if time.strftime("%Y%m%d", lt) == time.strftime("%Y%m%d"):
         return time.strftime("сегодня %H:%M", lt)
     return time.strftime("%d.%m.%Y %H:%M", lt)
+
+
+def plain(text: str | None) -> str:
+    """Текст, который можно показать в терминале: без управляющих символов
+    (названия сессий Claude составляет по тексту разговора, и они не должны
+    управлять терминалом); переводы строки и табуляции — пробелы."""
+    out = []
+    for ch in text or "":
+        if ch in "\n\r\t":
+            out.append(" ")
+        elif not unicodedata.category(ch).startswith("C"):
+            out.append(ch)
+    return " ".join("".join(out).split())
+
+
+def text_width(text: str) -> int:
+    """Сколько знакомест займёт текст в терминале."""
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def fit(text: str, width: int) -> str:
+    """Обрезать или дополнить пробелами ровно до width знакомест."""
+    if text_width(text) > width:
+        cut = ""
+        for ch in text:
+            if text_width(cut + ch) > width - 1:
+                break
+            cut += ch
+        text = cut.rstrip() + "…"
+    return text + " " * (width - text_width(text))
 
 
 def short_path(path: str | None) -> str:

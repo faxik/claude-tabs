@@ -12,10 +12,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from .common import LOG, Paths, atomic_write_json, atomic_write_text, short_path
+from .common import LOG, Paths, atomic_write_json, atomic_write_text, plain, short_path
 from .layout import leaves, prune
 from .procfs import ProcFS, live_sessions
 from .programs import plan_command, program_line
+from .sessions import ClaimError, claim_session
 
 PLAN_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
 TAB_REF_RE = re.compile(r"w(\d+)t(\d+)")
@@ -461,6 +462,24 @@ def tab_dir(paths: Paths, plan_id: str, ref: str) -> str | None:
     return tab.get("cwd") or None
 
 
+def claude_binary() -> str:
+    return os.environ.get("CLAUDE_TABS_CLAUDE_BIN") or "claude"
+
+
+def start_claude(sid: str, flags: list[str], cwd: str, label: str, out=sys.stdout, execvp=os.execvp) -> int:
+    """Заменить себя на «claude --resume …» в папке сессии. Возвращается,
+    только если запустить не удалось. Отметку запуска ставит вызывающий."""
+    argv = [claude_binary(), "--resume", sid, *flags]
+    print(f"claude-tabs: возобновляю «{label}» в {plain(short_path(cwd))}", file=out, flush=True)
+    LOG.info("запускаю %s в %s", " ".join(shlex.quote(a) for a in argv), cwd)
+    try:
+        os.chdir(cwd)
+        execvp(argv[0], argv)
+    except OSError as exc:
+        LOG.error("не удалось запустить %s в %s: %s", argv[0], cwd, exc)
+        print(f"claude-tabs: не удалось запустить {argv[0]}: {exc}", file=out)
+        return 5
+    return 0
 
 
 def _program_pane(paths: Paths, plan_id: str, ref: str, err) -> tuple[dict | None, int]:
@@ -564,7 +583,7 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
         LOG.debug("вкладка %s/%s: обычная оболочка в %s", plan_id, ref, tab.get("cwd"))
         return 0
     sid, cwd = tab["session_id"], tab["cwd"]
-    label = tab.get("title") or tab.get("name") or sid
+    label = plain(tab.get("title") or tab.get("name") or sid)
     if not SESSION_ID_RE.fullmatch(sid):
         print(f"claude-tabs: странный идентификатор сессии {sid!r}, не запускаю.", file=out)
         return 2
@@ -579,7 +598,12 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
     # действует ровно, пока жив он (а не его дочерние процессы). Вторая вкладка
     # с той же сессией, пока первая ещё стартует и не появилась в реестре
     # Claude, получит отказ.
-    holder = claim_session(paths, sid, proc)
+    try:
+        holder = claim_session(paths, sid, proc)
+    except ClaimError as exc:
+        LOG.warning("вкладка %s/%s: %s", plan_id, ref, exc)
+        print(f"claude-tabs: сессию «{label}» я не запускаю: {exc}.\nЗдесь — обычная оболочка.", file=out)
+        return 4
     if holder is not None:
         LOG.warning("вкладка %s/%s: сессию %s уже запускает процесс %s", plan_id, ref, sid, holder)
         print(f"claude-tabs: сессию «{label}» уже запускает другая вкладка (процесс {holder});\n"
@@ -594,15 +618,5 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
             print(f"claude-tabs: сессия «{label}» уже открыта в другом месте (процесс {s.pid}),\n"
                   f"второй экземпляр испортил бы её журнал. Здесь — обычная оболочка.", file=out)
             return 4
-    claude = os.environ.get("CLAUDE_TABS_CLAUDE_BIN") or "claude"
-    argv = [claude, "--resume", sid, *tab.get("flags", [])]
-    print(f"claude-tabs: возобновляю «{label}» в {short_path(cwd)}", file=out, flush=True)
-    LOG.info("вкладка %s/%s: запускаю %s в %s", plan_id, ref, " ".join(shlex.quote(a) for a in argv), cwd)
-    os.chdir(cwd)
-    try:
-        execvp(argv[0], argv)
-    except OSError as exc:
-        LOG.error("вкладка %s/%s: не удалось запустить %s: %s", plan_id, ref, argv[0], exc)
-        print(f"claude-tabs: не удалось запустить {argv[0]}: {exc}", file=out)
-        return 5
-    return 0
+    LOG.info("вкладка %s/%s: сессия %s", plan_id, ref, sid)
+    return start_claude(sid, tab.get("flags", []), cwd, label, out=out, execvp=execvp)

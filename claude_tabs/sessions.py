@@ -1,22 +1,265 @@
+"""Кто держит сессию Claude и где её место.
+
+Реестр Claude Code знает только работающие сессии. Здесь — всё остальное, что
+нужно, чтобы сессию можно было забрать в другой терминал и не потерять:
+
+- отметка запуска (session-locks/<сессия>.json): какой процесс сейчас держит
+  сессию. Её ставят и восстановление (run-tab), и take; процесс, заменивший
+  себя на claude, сохраняет номер, поэтому отметка остаётся верной;
+- запись переноса (taken.json): в какой вкладке Konsole место сессии и как её
+  открыть, когда она не работает.
+
+Состояние нигде не хранится, а выводится: «работает» — есть в реестре; «в
+пути» — в реестре нет, но процесс из отметки жив (закрывается или
+запускается); «закрыта» — ни того, ни другого.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from .common import LOG, FileLock, Paths, atomic_write_json
+from .procfs import ClaudeSession, ProcFS, live_sessions
+
+# Сколько помнить забранную сессию, которая больше не работает.
+KEEP_CLOSED = 7 * 86400
+
+
+class ClaimError(RuntimeError):
+    """Отметку запуска поставить не удалось: кто держит сессию, неизвестно."""
+
+
 def claim_session(paths: Paths, sid: str, proc: ProcFS, my_pid: int | None = None) -> int | None:
     """Записать отметку запуска сессии. Возвращает номер процесса, который уже
     запускает её (тогда отметка не пишется), или None."""
-    from .common import FileLock
     my_pid = os.getpid() if my_pid is None else my_pid
-    folder = paths.state_dir / "session-locks"
+    folder = _marks_dir(paths)
     guard = FileLock(folder / f"{sid}.lock")  # дескриптор не наследуется (PEP 446)
-    guard.acquire(timeout=5)
+    if not guard.acquire(timeout=5):
+        raise ClaimError(f"не удалось узнать, кто держит сессию {sid}: отметка занята")
     try:
         marker = folder / f"{sid}.json"
         try:
-            old = json.loads(marker.read_text())
-            st = proc.stat(int(old["pid"]))
-            if int(old["pid"]) != my_pid and st and st.start == str(old.get("start")) and st.state not in ("Z", "X"):
-                return int(old["pid"])
-        except (OSError, ValueError, KeyError, TypeError):
+            holder = _mark_holder(json.loads(marker.read_text()), proc)
+            if holder is not None and holder != my_pid:
+                return holder
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
         mine = proc.stat(my_pid)
-        atomic_write_json(marker, {"pid": my_pid, "start": mine.start if mine else None, "at": time.time()})
+        atomic_write_json(marker, {"pid": my_pid, "start": mine.start if mine else None, "at": time.time(),
+                                   "boot_id": proc.boot_id()})
         return None
     finally:
         guard.release()
+
+
+@dataclass(frozen=True)
+class Place:
+    """Вкладка Konsole, за которой числится сессия: процесс её оболочки."""
+    boot_id: str
+    shell_pid: int
+    shell_start: str
+
+
+@dataclass
+class Record:
+    """Запись переноса: место сессии и всё, чтобы открыть её, когда она не работает."""
+    session_id: str
+    cwd: str
+    flags: list[str] = field(default_factory=list)
+    name: str = ""
+    title: str = ""
+    seen: float = 0.0       # когда сессию последний раз видели работающей
+    taken_at: float = 0.0
+    place: Place | None = None
+
+
+@dataclass
+class Guest:
+    """Сессия, которая записывается в свою прежнюю вкладку, хотя живёт не в ней."""
+    session: ClaudeSession
+    shell_pid: int
+    title: str
+    taken_at: float
+    flags: list[str] | None = None   # None — взять из командной строки процесса
+
+
+def _marks_dir(paths: Paths) -> Path:
+    return paths.state_dir / "session-locks"
+
+
+def _mark_holder(data: dict, proc: ProcFS) -> int | None:
+    """Процесс из отметки, если он жив и это тот самый процесс."""
+    boot = data.get("boot_id")
+    if boot is not None and boot != proc.boot_id():
+        return None
+    pid = int(data["pid"])
+    st = proc.stat(pid)
+    return pid if st and st.start == str(data.get("start")) and st.state not in ("Z", "X") else None
+
+
+def read_records(paths: Paths) -> dict[str, Record]:
+    try:
+        raw = json.loads(paths.taken_file.read_text())["sessions"].items()
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        LOG.warning("записи переноса: повреждённый файл %s не учтён: %s", paths.taken_file, exc)
+        return {}
+    out = {}
+    for sid, d in raw:
+        try:
+            p = d.get("place")
+            out[sid] = Record(session_id=sid, cwd=str(d["cwd"]), flags=[str(f) for f in d.get("flags") or []],
+                              name=str(d.get("name") or ""), title=str(d.get("title") or ""),
+                              seen=float(d.get("seen") or 0), taken_at=float(d.get("taken_at") or 0),
+                              place=Place(str(p["boot_id"]), int(p["shell_pid"]), str(p["shell_start"])) if p else None)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            LOG.warning("записи переноса: запись %s не разобрана: %s", sid, exc)
+    return out
+
+
+def _write_records(paths: Paths, records: dict[str, Record]) -> None:
+    atomic_write_json(paths.taken_file, {"version": 1, "sessions": {
+        sid: {k: v for k, v in asdict(r).items() if k != "session_id"} for sid, r in records.items()}})
+
+
+def save_record(paths: Paths, record: Record) -> None:
+    """Записать (или заменить) запись переноса. Вызывать под restore.lock."""
+    records = read_records(paths)
+    records[record.session_id] = record
+    _write_records(paths, records)
+
+
+class Sessions:
+    """Одно чтение реестра Claude, отметок запуска и записей переноса."""
+
+    def __init__(self, paths: Paths, proc: ProcFS):
+        self.paths, self.proc = paths, proc
+        self.live = live_sessions(paths.sessions_dir, proc)
+        self.ppid = proc.ppid_map()
+        self.boot_id = proc.boot_id()
+        self.records = read_records(paths)
+        self._live_ids = {s.session_id for s in self.live}
+        self._holders = self._read_marks()
+        # Запись принадлежит сессии с тем же идентификатором, а если такой нет —
+        # сессии, которую держит процесс из отметки: идентификатор меняется и
+        # внутри одного процесса (/clear), такое видно в истории снимков.
+        self._record_by_pid: dict[int, Record] = {}
+        for sid, rec in self.records.items():
+            own = next((s for s in self.live if s.session_id == sid), None) or self._held_by(self._holders.get(sid))
+            if own:
+                self._record_by_pid.setdefault(own.pid, rec)
+
+    def _read_marks(self) -> dict[str, int]:
+        holders = {}
+        for path in _marks_dir(self.paths).glob("*.json"):
+            try:
+                pid = _mark_holder(json.loads(path.read_text()), self.proc)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if pid is not None:
+                holders[path.name[:-len(".json")]] = pid
+        return holders
+
+    def ancestors(self, pid: int) -> list[int]:
+        """Процесс и его предки, снизу вверх."""
+        chain = []
+        while pid > 1 and len(chain) < 256:
+            chain.append(pid)
+            pid = self.ppid.get(pid, 0)
+        return chain
+
+    def _held_by(self, holder: int | None) -> ClaudeSession | None:
+        """Сессия, которую держит процесс: он сам или ближайший его потомок
+        (сам Claude бывает потомком обёртки, а под ним — вложенный Claude)."""
+        if holder is None:
+            return None
+        found = [(self.ancestors(s.pid).index(holder), s) for s in self.live if holder in self.ancestors(s.pid)]
+        return min(found, key=lambda x: x[0])[1] if found else None
+
+    def record_of(self, session: ClaudeSession) -> Record | None:
+        return self._record_by_pid.get(session.pid)
+
+    def moving(self) -> dict[str, int]:
+        """Сессии в пути: идентификатор → процесс, который её закрывает или запускает."""
+        return {sid: pid for sid, pid in self._holders.items()
+                if sid not in self._live_ids and self._held_by(pid) is None}
+
+    def open_ids(self) -> set[str]:
+        """Что нельзя открывать второй раз: работающие сессии и сессии в пути."""
+        return self._live_ids | set(self.moving())
+
+    def closed(self) -> list[Record]:
+        """Забранные сессии, которые сейчас не работают; недавние раньше."""
+        busy = {r.session_id for r in self._record_by_pid.values()} | set(self.moving())
+        return sorted((r for sid, r in self.records.items() if sid not in busy), key=lambda r: -r.seen)
+
+    def place_of(self, session: ClaudeSession) -> Place | None:
+        """Вкладка сессии: предок, чей родитель — Konsole (D-Bus не нужен), а
+        для сессии вне Konsole — место из её записи."""
+        chain = self.ancestors(session.pid)
+        for pid, parent in zip(chain, chain[1:]):
+            if self.proc.comm(parent) == "konsole":
+                st = self.proc.stat(pid)
+                return Place(self.boot_id, pid, st.start) if st else None
+        rec = self.record_of(session)
+        return rec.place if rec else None
+
+    def _open_tab(self, place: Place | None) -> bool:
+        if place is None or place.boot_id != self.boot_id:
+            return False
+        st = self.proc.stat(place.shell_pid)
+        return bool(st) and st.start == place.shell_start
+
+    def guests(self) -> list[Guest]:
+        """Забранные сессии, чья прежняя вкладка ещё открыта."""
+        out = []
+        for s in self.live:
+            rec = self.record_of(s)
+            if rec and s.kind == "interactive" and self._open_tab(rec.place):
+                out.append(Guest(s, rec.place.shell_pid, rec.title, rec.taken_at))
+        for sid, pid in self.moving().items():
+            rec = self.records.get(sid)
+            if rec and self._open_tab(rec.place):
+                out.append(Guest(ClaudeSession(pid=pid, session_id=sid, cwd=rec.cwd, name=rec.name, status="moving",
+                                               kind="interactive"), rec.place.shell_pid, rec.title, rec.taken_at,
+                                 list(rec.flags)))
+        return out
+
+
+def refresh_records(paths: Paths, proc: ProcFS, native: set[str], now: float | None = None) -> None:
+    """Обновить записи переноса по тому, что видно сейчас (вызывает save под
+    restore.lock). native — сессии, которые живут во вкладках Konsole обычным
+    образом: их место известно и без записи."""
+    now = time.time() if now is None else now
+    look = Sessions(paths, proc)
+    if not look.records:
+        return
+    by_record = {look.record_of(s).session_id: s for s in look.live if look.record_of(s)}
+    moving = look.moving()
+    out: dict[str, Record] = {}
+    for sid, rec in look.records.items():
+        s = by_record.get(sid)
+        if s and s.session_id in native:
+            LOG.info("перенос: сессия %s снова во вкладке Konsole, запись не нужна", s.session_id)
+            continue
+        if s:
+            rec.seen, rec.name, rec.cwd = now, s.name or rec.name, s.cwd or rec.cwd
+            if s.session_id != sid:
+                LOG.info("перенос: у процесса %s новая сессия %s вместо %s", s.pid, s.session_id, sid)
+                rec.session_id = s.session_id
+                try:
+                    claim_session(paths, s.session_id, proc, my_pid=look._holders.get(sid, s.pid))
+                except ClaimError as exc:
+                    LOG.warning("перенос: %s", exc)
+        elif sid in moving:
+            rec.seen = now
+        elif now - rec.seen > KEEP_CLOSED:
+            LOG.info("перенос: сессия %s не работает больше недели, запись удалена", sid)
+            continue
+        out[rec.session_id] = rec
+    _write_records(paths, out)

@@ -10,6 +10,7 @@ from .common import LOG
 from .konsole import DBusError, KonsoleBus
 from .layout import LayoutError, leaves, normalize_percents, pair_window, parse_hierarchy, unwrap
 from .procfs import ClaudeSession, ProcFS, live_sessions, looks_like_claude
+from .sessions import Guest
 
 SNAPSHOT_VERSION = 2  # 2: деление экрана (поле layout окна), панели в наглядном порядке
 
@@ -34,6 +35,8 @@ DROP_REQUIRED_VALUE = {"--session-id", "--name", "-n", "--system-prompt", "--app
                        "--input-format", "--max-turns", "--tools", "--betas", "--setting-sources",
                        "--json-schema", "--permission-prompt-tool", "--max-budget-usd", "--agents",
                        "--environment", "--plugin-url", "--remote-control-session-name-prefix"}
+# Выбор и имя сессии: при возобновлении их заменяет --resume, терять нечего.
+SESSION_FLAGS = {"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--name", "-n"}
 DROP_OPTIONAL_VALUE = {"--resume", "-r", "--worktree", "-w", "--from-pr", "--teleport", "--cloud",
                        "--remote-control", "--debug"}
 
@@ -47,7 +50,14 @@ def _absolute(value: str, cwd: str) -> str:
 
 def filter_flags(argv: list[str], cwd: str) -> list[str]:
     """Оставить только переносимые флаги из командной строки процесса Claude."""
+    return split_flags(argv, cwd)[0]
+
+
+def split_flags(argv: list[str], cwd: str) -> tuple[list[str], list[str]]:
+    """Переносимые флаги и имена тех, что потеряются (без значений: в них
+    бывают секреты). Стартовый запрос и выбор сессии потерей не считаются."""
     out: list[str] = []
+    lost: list[str] = []
     args = argv[1:]
     i = 0
     while i < len(args):
@@ -84,6 +94,8 @@ def filter_flags(argv: list[str], cwd: str) -> list[str]:
             else:
                 out.extend([name, values[0]])
             continue
+        if name.startswith("-") and name not in SESSION_FLAGS and name not in lost:
+            lost.append(name)
         if inline is None and name in DROP_REQUIRED_VALUE:
             i += 2  # флаг и его значение, каким бы оно ни было
             continue
@@ -91,7 +103,7 @@ def filter_flags(argv: list[str], cwd: str) -> list[str]:
             i += 2 if i + 1 < len(args) and not args[i + 1].startswith("-") else 1
             continue
         i += 1  # позиционный аргумент, выбор сессии или незнакомый флаг — не переносим
-    return out
+    return out, lost
 
 
 @dataclass
@@ -99,6 +111,7 @@ class Candidate:
     session: ClaudeSession
     chain: list[int] = field(default_factory=list)  # от процесса сессии вверх, без процесса вкладки
     tab_pid: int = 0
+    guest: Guest | None = None  # сессия забрана в другой терминал, здесь — её место
 
 
 def assign_sessions(live: list[ClaudeSession], tab_pids: set[int],
@@ -142,11 +155,17 @@ def assign_sessions(live: list[ClaudeSession], tab_pids: set[int],
 
 def pick_for_tab(cands: list[Candidate], fg_pid: int) -> tuple[Candidate, list[Candidate]]:
     """Если под одной вкладкой несколько сессий (например, одна приостановлена
-    по Ctrl+Z), главной считается та, что на переднем плане; остальные не
+    по Ctrl+Z), главной считается та, что на переднем плане; за ней — забранные
+    в другой терминал, последняя раньше прочих; затем остальные. Неглавные не
     теряются, а получат отдельные вкладки рядом."""
     def is_fg(c: Candidate) -> bool:
         return fg_pid == c.session.pid or fg_pid in c.chain
-    ordered = sorted(cands, key=lambda c: (not is_fg(c), len(c.chain), -(c.session.started_at or 0)))
+
+    def key(c: Candidate):
+        if c.guest:
+            return (1, 0, -c.guest.taken_at)
+        return (0 if is_fg(c) else 2, len(c.chain), -(c.session.started_at or 0))
+    ordered = sorted(cands, key=key)
     return ordered[0], ordered[1:]
 
 
@@ -160,24 +179,31 @@ def _topmost_claude(cand: Candidate, proc: ProcFS) -> int:
 
 
 def _claude_tab(cand: Candidate, tab: dict, proc: ProcFS, extra: bool) -> dict:
-    s = cand.session
-    argv = proc.cmdline(_topmost_claude(cand, proc))
-    return {
+    s, guest = cand.session, cand.guest
+    if guest and guest.flags is not None:
+        flags = guest.flags
+    else:
+        flags = filter_flags(proc.cmdline(_topmost_claude(cand, proc)), s.cwd)
+    title = "" if extra else tab.get("title", "")
+    pane = {
         "kind": "claude",
         "session_id": s.session_id,
         "cwd": s.cwd,
         "shell_cwd": proc.cwd(tab["shell_pid"]),
         "name": s.name,
         "status": s.status,
-        "title": "" if extra else tab.get("title", ""),
+        "title": (guest.title or title) if guest else title,
         "title_format": None if extra else tab.get("title_format"),
         "profile": tab.get("profile", ""),
-        "flags": filter_flags(argv, s.cwd),
+        "flags": flags,
         "pid": s.pid,
         "shell_pid": tab["shell_pid"],
         "konsole_session": tab["konsole_session"],
         "extra": extra,
     }
+    if guest:
+        pane["away"] = True  # работает в другом терминале, после перезагрузки вернётся сюда
+    return pane
 
 
 def _shell_tab(tab: dict, proc: ProcFS) -> dict:
@@ -201,10 +227,29 @@ def _shell_tab(tab: dict, proc: ProcFS) -> dict:
     }
 
 
+def _seat_guests(by_tab: dict[int, list[Candidate]], outside: list[ClaudeSession], tab_pids: set[int],
+                 guests) -> list[ClaudeSession]:
+    """Посадить забранные сессии в их прежние вкладки. Возвращает тех, кто
+    остался вне Konsole. Сессия, уже привязанная к вкладке по процессам, сидит
+    там, где живёт, — её запись ни на что не влияет."""
+    native = {c.session.session_id for cands in by_tab.values() for c in cands}
+    for g in guests:
+        sid = g.session.session_id
+        if sid in native or g.shell_pid not in tab_pids:
+            continue
+        native.add(sid)
+        session = next((s for s in outside if s.session_id == sid), g.session)
+        outside = [s for s in outside if s.session_id != sid]
+        LOG.debug("привязка: сессия %s забрана в другой терминал, её место — вкладка с процессом %s", sid, g.shell_pid)
+        by_tab.setdefault(g.shell_pid, []).append(Candidate(session, [], g.shell_pid, guest=g))
+    return outside
+
+
 def build_snapshot(raw_windows: list[dict], live: list[ClaudeSession], proc: ProcFS,
-                   ppid: dict[int, int], boot_id: str, now: float) -> dict:
+                   ppid: dict[int, int], boot_id: str, now: float, guests=()) -> dict:
     tab_pids = {t["shell_pid"] for w in raw_windows for t in w["tabs"]}
     by_tab, outside = assign_sessions(live, tab_pids, ppid)
+    outside = _seat_guests(by_tab, outside, tab_pids, guests)
     windows = []
     for w in raw_windows:
         tabs: list[dict] = []
@@ -299,10 +344,12 @@ def read_window(bus: KonsoleBus, service: str, window: str) -> dict:
             "tabs": [bus.session_info(service, s) for s in sessions]}
 
 
-def observe(bus: KonsoleBus, proc: ProcFS, sessions_dir: Path, now: float | None = None) -> dict:
+def observe(bus: KonsoleBus, proc: ProcFS, sessions_dir: Path, now: float | None = None, guests=()) -> dict:
     """Снять снимок с живой системы. Любая ошибка D-Bus поднимается наверх:
     неполный снимок не записывается (иначе непрочитанная вкладка выглядела бы
-    обычной оболочкой и сессия Claude пропала бы из снимка)."""
+    обычной оболочкой и сессия Claude пропала бы из снимка). guests — сессии,
+    забранные в другой терминал (sessions.Sessions.guests): они записываются в
+    свои прежние вкладки."""
     now = time.time() if now is None else now
     live = live_sessions(sessions_dir, proc)
     raw_windows = []
@@ -315,7 +362,7 @@ def observe(bus: KonsoleBus, proc: ProcFS, sessions_dir: Path, now: float | None
             raw = read_window(bus, service, window)
             raw["konsole_start"] = st.start if st else None
             raw_windows.append(raw)
-    return build_snapshot(raw_windows, live, proc, proc.ppid_map(), proc.boot_id(), now)
+    return build_snapshot(raw_windows, live, proc, proc.ppid_map(), proc.boot_id(), now, guests=guests)
 
 
 def window_tabs(w: dict) -> list[list[dict]]:

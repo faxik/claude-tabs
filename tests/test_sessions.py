@@ -145,6 +145,15 @@ class OverlayTest(Base):
             self.assertEqual([t["kind"] for t in s["windows"][0]["tabs"]], ["shell"])
             self.assertEqual([o["session_id"] for o in s["outside"]], ["S"])
 
+    def test_background_session_is_not_seated(self):
+        """Фоновые сессии открывает claude attach, вкладке они не принадлежат."""
+        self.record()
+        self.taken()
+        self.assertEqual(len(self.look().guests()), 1)                            # контроль
+        self.fs.kill(301)
+        self.taken(kind="bg")
+        self.assertEqual(self.look().guests(), [])
+
     def test_moving_session_is_written_from_the_record(self):
         self.record()
         self.fs.process(400, 1, ["python3", "claude-tabs", "take"], start=9)

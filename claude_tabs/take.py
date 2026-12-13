@@ -66,6 +66,7 @@ class Row:
     session: ClaudeSession | None = None
     away: bool = False
     window_name: str = ""
+    title: str = ""          # заголовок прежней вкладки, чтобы показывать его, пока сессия не там
 
     @property
     def label(self) -> str:
@@ -90,6 +91,8 @@ def classify(session: ClaudeSession, look: Sessions) -> str:
         return "suspended"
     if session.status in ("waiting", "busy"):
         return session.status
+    if session.status == "shell":   # замерено: так реестр называет «ждёт ввода, но держит фоновую команду»
+        return "background"
     if session.status != "idle":
         return "unknown"
     children = (pid for pid, parent in look.ppid.items() if parent == session.pid)
@@ -127,10 +130,11 @@ def _custom_title(pane: dict) -> bool:
 
 
 def _row(session_id: str, look: Sessions, tab: str, name: str | None, cwd: str, away: bool = False,
-         custom: bool = False) -> Row:
+         custom: bool = False, title: str = "") -> Row:
     state, session = state_of(session_id, look)
     name = plain(name) or session_id[:8]
-    row = Row(session_id, tab, name, state, cwd, session=session, away=away, window_name=tab if custom else name)
+    row = Row(session_id, tab, name, state, cwd, session=session, away=away, window_name=tab if custom else name,
+              title=plain(title))
     if session:
         row.flags, row.lost = split_flags(look.proc.cmdline(top_claude(session, look)), session.cwd)
     elif session_id in look.records:
@@ -155,17 +159,20 @@ def survey(paths: Paths, proc: ProcFS, bus, my_pid: int | None = None) -> Survey
         for w in snap["windows"]:
             for t in w["tabs"]:
                 if t["kind"] == "claude" and t["session_id"] not in rows:
-                    rows[t["session_id"]] = _row(t["session_id"], look, tab_label(t.get("title", ""), t["cwd"]), t.get("name"),
-                                                 t["cwd"], t.get("away", False), _custom_title(t))
+                    label = tab_label(t.get("title", ""), t["cwd"])
+                    rows[t["session_id"]] = _row(t["session_id"], look, label, t.get("name"), t["cwd"],
+                                                 t.get("away", False), _custom_title(t), title=label)
     for s in assign_sessions(look.live, set(), look.ppid)[1]:
         if s.kind == "interactive" and s.session_id not in rows:
             rec = look.record_of(s)
-            known = look.place_of(s) is not None and snap is None
-            tab = plain(rec.title) if rec and rec.title else "(вкладка Konsole)" if known else "(вне Konsole)"
-            rows[s.session_id] = _row(s.session_id, look, tab, s.name, s.cwd, away=bool(rec))
+            title = rec.title if rec else ""
+            in_tab = snap is None and look.place_of(s) is not None   # Konsole молчит, но вкладка видна по процессам
+            tab = plain(title) or ("(вкладка Konsole)" if in_tab else "(вне Konsole)")
+            rows[s.session_id] = _row(s.session_id, look, tab, s.name, s.cwd, away=bool(rec), title=title)
     for rec in look.closed():
         if rec.session_id not in rows:
-            rows[rec.session_id] = _row(rec.session_id, look, plain(rec.title) or "(вне Konsole)", rec.name, rec.cwd)
+            tab = plain(rec.title) or ("(вкладка Konsole)" if rec.place else "(вне Konsole)")
+            rows[rec.session_id] = _row(rec.session_id, look, tab, rec.name, rec.cwd, title=rec.title)
     background = [plain(s.name) or s.session_id[:8] for s in look.live if s.kind != "interactive"]
     return Survey([r for sid, r in rows.items() if sid not in mine], background, snap is not None)
 
@@ -347,7 +354,7 @@ def transfer(paths: Paths, row: Row, proc: ProcFS, *, out=sys.stdout, execvp=os.
         rec = look.record_of(session) if session else look.records.get(row.session_id)
         now = time.time()
         save_record(paths, Record(session_id=row.session_id, cwd=row.cwd, flags=row.flags, name=row.name,
-                                  title=rec.title if rec and row.away else "" if row.tab.startswith("(") else row.tab,
+                                  title=row.title,
                                   seen=now if session or not rec else rec.seen, taken_at=now,
                                   place=look.place_of(session) if session else rec.place if rec else None))
         terminal = _stop(row, paths, proc, look, session, wait, terminate, sleep, out) if session else None

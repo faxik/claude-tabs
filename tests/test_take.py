@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -97,9 +98,10 @@ class StateTest(TakeBase):
         self.claude(206, "suspended", state="T")
         self.claude(207, "mcp")
         self.fs.process(307, 207, ["node", "server.js"])
+        self.claude(208, "shell", status="shell")
         got = {r.session_id: r.state for r in self.survey().rows}
         self.assertEqual(got, {"free": "free", "waiting": "waiting", "busy": "busy", "background": "background",
-                               "unknown": "unknown", "suspended": "suspended", "mcp": "free"})
+                               "unknown": "unknown", "suspended": "suspended", "mcp": "free", "shell": "background"})
 
     def test_only_free_and_closed_go_without_a_question(self):
         self.assertEqual({k for k, s in take.STATES.items() if not s.loss and not s.refusal}, {"free", "closed"})
@@ -148,6 +150,8 @@ class SurveyTest(TakeBase):
         self.assertEqual([(r.tab, r.state) for r in found.rows], [("(вкладка Konsole)", "free")])
         self.move(found.rows[0])
         self.assertEqual(read_records(self.paths)["S"].place, Place("boot-now", 100, "11"))
+        self.fs.kill(self.me)
+        self.assertEqual((self.row(bus=None).state, self.row(bus=None).tab), ("closed", "(вкладка Konsole)"))
 
     def test_names_cannot_control_the_terminal(self):
         self.claude(201, "S", name="имя\x1b]0;чужой заголовок\x07\x1b[2J\n" + BIDI + "вторая")
@@ -203,8 +207,9 @@ class TransferTest(TakeBase):
         self.claude(201, "S", parent=200, argv=("/x/claude/versions/2.1.346",))
         row = self.row()
         self.assertEqual(row.flags, ["--model", "sonnet"])
-        with self.assertRaises(take.Refused):
+        with self.assertRaises(take.Refused) as e:
             self.move(row, wait=0)                              # ребёнок завершился, обёртка жива
+        self.assertIn("не закрылась", str(e.exception))
         self.assertNotIn("exec", [x[0] for x in self.log])
 
     def test_state_change_after_the_list_is_a_refusal(self):
@@ -217,6 +222,16 @@ class TransferTest(TakeBase):
         busy = self.row()
         self.fs.session(201, "S", start=201, cwd=str(self.work), status="idle")
         self.assertEqual(self.move(busy), 0)                    # освободилась — можно
+
+    def test_suspended_after_the_list_is_refused_with_its_reason(self):
+        self.claude(201, "S")
+        row = self.row()
+        self.fs.kill(201)
+        self.claude(201, "S", state="T")                         # тот же процесс, но остановлен по Ctrl+Z
+        with self.assertRaises(take.Refused) as e:
+            self.move(row)
+        self.assertIn("fg", str(e.exception))
+        self.assertEqual(self.log, [])
 
     def test_state_is_checked_again_right_before_the_signal(self):
         self.claude(201, "S")
@@ -419,12 +434,38 @@ class SystemTest(unittest.TestCase):
             self.assertIsNotNone(fd)
             take._notify_terminal(os.dup(fd))
             self.assertIn("claude-tabs take", os.read(master, 4096).decode())   # контроль: вывод доходит
-            termios.tcflow(slave, termios.TCOOFF)
-            t0 = time.monotonic()
-            take._notify_terminal(fd)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            termios.tcflow(slave, termios.TCOOFF)                                  # Ctrl+S там
+            t = threading.Thread(target=take._notify_terminal, args=(fd,), daemon=True)
+            t.start()
+            t.join(2)
+            self.assertFalse(t.is_alive(), "строка в остановленный терминал повесила перенос")
         finally:
             termios.tcflow(slave, termios.TCOON)
+            child.kill()
+            child.wait()
+            os.close(master)
+            os.close(slave)
+
+    def test_only_a_numbered_pseudoterminal_is_opened(self):
+        """/dev/ptmx открылся бы как новый терминал, а не как терминал сессии."""
+        with mock.patch.object(ProcFS, "fd_target", return_value="/dev/ptmx"):
+            self.assertIsNone(take.open_terminal(ProcFS(), os.getpid()))
+
+    def test_own_terminal_is_not_opened(self):
+        import pty
+        master, slave = pty.openpty()
+        saved = os.dup(0)
+        child = subprocess.Popen(["sleep", "30"], stdin=slave)
+        try:
+            os.dup2(slave, 0)
+            self.assertIsNone(take.open_terminal(ProcFS(), child.pid))
+            os.dup2(saved, 0)
+            fd = take.open_terminal(ProcFS(), child.pid)                         # контроль: чужой открывается
+            self.assertIsNotNone(fd)
+            os.close(fd)
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
             child.kill()
             child.wait()
             os.close(master)

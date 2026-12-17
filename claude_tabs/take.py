@@ -17,12 +17,13 @@ import sys
 import time
 from dataclasses import dataclass, field
 
+from .claude_args import split_flags
 from .common import LOG, FileLock, Paths, fit, plain, short_path, text_width
 from .konsole import DBusError
 from .procfs import ClaudeSession, ProcFS
 from .restore import SESSION_ID_RE, claude_binary, start_claude
 from .sessions import ClaimError, Record, Sessions, claim_session, save_record
-from .snapshot import assign_sessions, observe, split_flags
+from .snapshot import assign_sessions, observe
 
 LOCK_WAIT = 15.0
 EXIT_WAIT = 30.0

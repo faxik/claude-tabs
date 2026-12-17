@@ -22,6 +22,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .claude_args import DROP_REQUIRED_VALUE, VALUE_FLAGS, VARIADIC_FLAGS, filter_flags
 from .common import LOG, FileLock, Paths, atomic_write_json
 from .procfs import ClaudeSession, ProcFS, live_sessions, looks_like_claude
 
@@ -171,7 +172,6 @@ def named_session(argv: list[str]) -> str | None:
     """Сессия, названная в командной строке Claude (--resume ID или название).
     Значения других ключей и текст запроса после «--» сессию не называют;
     --fork-session открывает новую сессию, а не эту."""
-    from .snapshot import DROP_REQUIRED_VALUE, VALUE_FLAGS, VARIADIC_FLAGS   # snapshot зависит от этого модуля
     found, i = None, 1
     while i < len(argv):
         arg = argv[i]
@@ -369,7 +369,6 @@ def refresh_records(paths: Paths, proc: ProcFS, native: set[str], now: float | N
     """Обновить записи переноса по тому, что видно сейчас (вызывает save под
     restore.lock). native — сессии, которые живут во вкладках Konsole обычным
     образом: их место известно и без записи."""
-    from .snapshot import filter_flags   # snapshot сам зависит от этого модуля
     now = time.time() if now is None else now
     prune_marks(paths, proc, now)
     look = look or Sessions(paths, proc)

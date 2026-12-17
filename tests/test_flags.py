@@ -1,6 +1,6 @@
 import unittest
 
-from claude_tabs.snapshot import filter_flags
+from claude_tabs.claude_args import filter_flags
 
 
 class FilterFlagsTest(unittest.TestCase):

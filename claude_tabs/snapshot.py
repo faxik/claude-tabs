@@ -1,12 +1,11 @@
 """Снимок: какие окна и вкладки открыты в Konsole и какая сессия Claude в какой вкладке."""
 from __future__ import annotations
 
-import os
-import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .claude_args import filter_flags
 from .common import LOG
 from .konsole import DBusError, KonsoleBus
 from .layout import LayoutError, leaves, normalize_percents, pair_window, parse_hierarchy, unwrap
@@ -14,7 +13,6 @@ from .procfs import ClaudeSession, ProcFS, live_sessions, looks_like_claude
 from .sessions import Guest
 
 SNAPSHOT_VERSION = 2  # 2: деление экрана (поле layout окна), панели в наглядном порядке
-
 
 
 @dataclass

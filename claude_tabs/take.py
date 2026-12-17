@@ -17,12 +17,11 @@ import sys
 import time
 from dataclasses import dataclass, field
 
-from .claude_args import split_flags
 from .common import LOG, FileLock, Paths, fit, plain, short_path, text_width
 from .konsole import DBusError
 from .procfs import ClaudeSession, ProcFS
 from .restore import SESSION_ID_RE, claude_binary, start_claude
-from .sessions import ClaimError, Record, Sessions, claim_session, save_record
+from .sessions import ClaimError, Record, Sessions, claim, mark, save_record
 from .snapshot import assign_sessions, observe
 
 LOCK_WAIT = 15.0
@@ -102,12 +101,8 @@ def classify(session: ClaudeSession, look: Sessions) -> str:
 
 
 def state_of(session_id: str, look: Sessions) -> tuple[str, ClaudeSession | None]:
-    copies = [s for s in look.live if s.session_id == session_id]
-    if len(copies) > 1 or (copies and look.started(session_id)):   # вторая копия уже запускается
-        return "double", None
-    if copies:
-        return classify(copies[0], look), copies[0]
-    return ("moving" if session_id in look.moving() else "closed"), None
+    found = look.state(session_id)
+    return (classify(found.session, look) if found.session else found.kind), found.session
 
 
 def tab_label(title: str, cwd: str) -> str:
@@ -128,7 +123,7 @@ def _row(session_id: str, look: Sessions, tab: str, name: str | None, cwd: str, 
     row = Row(session_id, tab, name, state, cwd, session=session, away=away, window_name=tab if custom else name,
               title=plain(title))
     if session:
-        row.flags, row.lost = split_flags(look.proc.cmdline(look.top_claude(session)), session.cwd)
+        row.flags, row.lost = look.flags(session) or ([], [])
         st = look.proc.stat(session.pid)
         row.start = st.start if st else None
     elif session_id in look.records:
@@ -146,7 +141,7 @@ def survey(paths: Paths, proc: ProcFS, bus, my_pid: int | None = None) -> Survey
     snap = None
     if bus is not None:
         try:
-            snap = observe(bus, proc, paths.sessions_dir, guests=look.guests())
+            snap = observe(bus, look, guests=look.guests())
         except DBusError as exc:
             LOG.warning("Konsole не ответил: %s", exc)
     if snap is not None:
@@ -294,7 +289,7 @@ def _recheck(row: Row, look: Sessions) -> ClaudeSession | None:
 def _stop(row: Row, paths: Paths, proc: ProcFS, look: Sessions, session: ClaudeSession, wait: float, terminate, sleep,
           out) -> int | None:
     """Закрыть прежнюю копию и дождаться её конца. Возвращает её терминал на вывод."""
-    chain = look.claude_chain(session)
+    chain = look.chain(session)
     starts = {}
     for pid in chain:
         st = proc.stat(pid)
@@ -302,7 +297,7 @@ def _stop(row: Row, paths: Paths, proc: ProcFS, look: Sessions, session: ClaudeS
             starts[pid] = st.start
     # Отметка — на сам процесс сессии: это он пишет журнал, и пока он жив,
     # сессия «в пути», даже если обёртка над ним уже завершилась.
-    holder = claim_session(paths, row.session_id, proc, my_pid=session.pid, replace=set(chain))
+    holder = mark(paths, row.session_id, proc, pid=session.pid, replace=set(chain))
     if holder is not None:
         raise Refused(f"её держит другой процесс ({holder})")
     terminal = open_terminal(proc, session.pid)
@@ -343,13 +338,12 @@ def _notify_terminal(terminal: int | None) -> None:
 
 
 def _nobody_else(paths: Paths, proc: ProcFS, sid: str) -> None:
-    """Последняя проверка перед запуском: отметка теперь наша, в реестре сессии
-    нет, и никакой Claude с ней в командной строке не запускается."""
-    if claim_session(paths, sid, proc) is not None:
-        raise Refused("её уже открывает другой терминал или восстановление вкладок")
-    look = Sessions(paths, proc)
-    if sid in {s.session_id for s in look.live} or look.started(sid):
-        raise Refused("её уже открыли в другом терминале")
+    """Последняя проверка перед запуском: сессия теперь за нами и больше ни за кем."""
+    state = claim(paths, proc, sid)
+    if state.kind == "moving":
+        raise Refused(f"её уже открывает другой терминал или восстановление вкладок (процесс {state.pid})")
+    if state.kind != "mine":
+        raise Refused(f"её уже открыли в другом терминале (процесс {state.pid})")
 
 
 def transfer(paths: Paths, row: Row, proc: ProcFS, *, out=sys.stdout, execvp=os.execvp, terminate=send_term,

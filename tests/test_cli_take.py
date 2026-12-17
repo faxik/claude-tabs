@@ -4,7 +4,7 @@ from unittest import mock
 
 from claude_tabs import cli
 from claude_tabs.procfs import ProcFS
-from claude_tabs.sessions import claim_session, read_records
+from claude_tabs.sessions import read_records
 from claude_tabs.store import Store
 from tests.test_mapping import tab
 from tests.test_sessions import Base

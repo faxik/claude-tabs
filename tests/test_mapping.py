@@ -1,6 +1,8 @@
 import unittest
 
+from claude_tabs.common import Paths
 from claude_tabs.procfs import ProcFS, live_sessions
+from claude_tabs.sessions import Sessions
 from claude_tabs.snapshot import build_snapshot, composition
 from tests.fakes import FakeSystem
 
@@ -41,8 +43,8 @@ class MappingTest(unittest.TestCase):
         self.fs.close()
 
     def snap(self, windows):
-        live = live_sessions(self.fs.sessions, self.proc)
-        return build_snapshot(windows, live, self.proc, self.proc.ppid_map(), "boot-now", 1.0)
+        look = Sessions(Paths(self.fs.root / "claude", self.fs.root / "state", self.fs.root / "config"), self.proc)
+        return build_snapshot(windows, look, self.proc.ppid_map(), 1.0)
 
     def test_wrapper_process_maps_to_tab_and_flags_come_from_what_was_typed(self):
         self.fs.process(100, 1, ["/usr/bin/zsh"], cwd="/home/u")

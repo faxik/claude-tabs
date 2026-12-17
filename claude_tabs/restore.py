@@ -14,9 +14,9 @@ from pathlib import Path
 
 from .common import LOG, Paths, atomic_write_json, atomic_write_text, plain, short_path
 from .layout import leaves, prune
-from .procfs import ProcFS, live_sessions
+from .procfs import ProcFS
 from .programs import plan_command, program_line
-from .sessions import ClaimError, claim_session
+from .sessions import ClaimError, Sessions, claim, mark, running_ids
 
 PLAN_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
 TAB_REF_RE = re.compile(r"w(\d+)t(\d+)")
@@ -372,7 +372,8 @@ def launch(paths: Paths, plan: dict, bus, out=sys.stdout, popen=subprocess.Popen
 
 def verify(paths: Paths, plan: dict, proc: ProcFS, timeout: float | None = None,
            out=sys.stdout, interactive: bool = False) -> dict[str, bool]:
-    """Дождаться, пока каждая возобновлённая сессия появится в реестре Claude."""
+    """Дождаться, пока каждая возобновлённая сессия появится в реестре Claude.
+    Отметки запуска мало: она есть и у сессии, которая так и не открылась."""
     wanted = {t["session_id"] for t in plan_claude_tabs(plan)}
     if not wanted:
         return {}
@@ -382,7 +383,7 @@ def verify(paths: Paths, plan: dict, proc: ProcFS, timeout: float | None = None,
     ok: set[str] = set()
     last_report = -1
     while time.monotonic() < deadline:
-        ok = wanted & {s.session_id for s in live_sessions(paths.sessions_dir, proc)}
+        ok = wanted & running_ids(paths, proc)
         if interactive and len(ok) != last_report:
             print(f"\r  запущено сессий: {len(ok)} из {len(wanted)}", end="", file=out, flush=True)
             last_report = len(ok)
@@ -413,7 +414,7 @@ def settle_check(paths: Paths, plan: dict, launched: list[dict], bus, proc: Proc
     for attempt in range(3):
         sleep(wait)
         try:
-            snap = observe(bus, proc, paths.sessions_dir)
+            snap = observe(bus, Sessions(paths, proc))   # только то, что видно сейчас, без забранных сессий
             break
         except Exception as exc:  # noqa: BLE001 — например, соседнее окно закрылось во время опроса
             LOG.warning("итоговая проверка, попытка %s: %s", attempt + 1, exc)
@@ -597,30 +598,25 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
               f"в другой папке Claude работал бы не с теми файлами. Если папка переехала:\n"
               f"  cd <новая папка> && claude --resume {sid}", file=out)
         return 3
-    # Отметка запуска: «эту сессию запустил процесс P со временем старта S».
     # После exec номер процесса остаётся номером самого Claude, поэтому отметка
-    # действует ровно, пока жив он (а не его дочерние процессы). Вторая вкладка
-    # с той же сессией, пока первая ещё стартует и не появилась в реестре
-    # Claude, получит отказ.
+    # запуска действует ровно, пока жив он (а не его дочерние процессы). Вторая
+    # вкладка с той же сессией, пока первая ещё стартует и не появилась в
+    # реестре Claude, получит отказ.
+    delay = float(tab.get("delay") or 0)
     try:
-        holder = claim_session(paths, sid, proc)
+        if delay > 0:
+            mark(paths, sid, proc)   # место за нами, пока ждём своей очереди; решает claim
+            sleep(delay)
+        state = claim(paths, proc, sid, name=tab.get("name"))
     except ClaimError as exc:
         LOG.warning("вкладка %s/%s: %s", plan_id, ref, exc)
         print(f"claude-tabs: сессию «{label}» я не запускаю: {exc}.\nЗдесь — обычная оболочка.", file=out)
         return 4
-    if holder is not None:
-        LOG.warning("вкладка %s/%s: сессию %s уже запускает процесс %s", plan_id, ref, sid, holder)
-        print(f"claude-tabs: сессию «{label}» уже запускает другая вкладка (процесс {holder});\n"
+    if state.kind != "mine":
+        LOG.warning("вкладка %s/%s: сессия %s занята (%s, процесс %s), не запускаю", plan_id, ref, sid, state.kind, state.pid)
+        where = "открывается или закрывается" if state.kind == "moving" else "уже открыта"
+        print(f"claude-tabs: сессия «{label}» {where} в другом месте (процесс {state.pid}),\n"
               f"второй экземпляр испортил бы её журнал. Здесь — обычная оболочка.", file=out)
         return 4
-    delay = float(tab.get("delay") or 0)
-    if delay > 0:
-        sleep(delay)
-    for s in live_sessions(paths.sessions_dir, proc):
-        if s.session_id == sid:
-            LOG.warning("вкладка %s/%s: сессия %s уже работает (процесс %s), второй раз не запускаю", plan_id, ref, sid, s.pid)
-            print(f"claude-tabs: сессия «{label}» уже открыта в другом месте (процесс {s.pid}),\n"
-                  f"второй экземпляр испортил бы её журнал. Здесь — обычная оболочка.", file=out)
-            return 4
     LOG.info("вкладка %s/%s: сессия %s", plan_id, ref, sid)
     return start_claude(sid, tab.get("flags", []), cwd, label, out=out, execvp=execvp)

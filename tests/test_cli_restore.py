@@ -3,9 +3,12 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from claude_tabs import cli
 from claude_tabs.common import Paths
+from claude_tabs.procfs import ProcFS
+from claude_tabs.sessions import mark
 from claude_tabs.store import Store
 from tests.test_store import snap
 
@@ -100,6 +103,38 @@ class DoRestoreResolutionTest(unittest.TestCase):
         self.assertIsNone(self.store.pinned())
         self.assertIn(base.id, self.store.resolved())
 
+    def test_session_only_starting_elsewhere_keeps_snapshot_and_pin(self):
+        """«Уже открытую» сессию план пропускает, но она могла только запускаться и не открыться."""
+        self.store.pin(self.entry, "A")
+        mark(self.paths, "x", ProcFS())                          # держит живой процесс, в реестре нет
+        self.assertEqual(self.run_restore({"y": True}, []), 0)
+        self.assertEqual([t["session_id"] for t in self.plans[0]["windows"][0]["tabs"]], ["y"])
+        self.assertIsNotNone(self.store.pinned())
+        self.assertNotIn(self.entry.id, self.store.resolved())
+        self.assertIn("занята другим процессом, а сейчас не работает", self.out)
+        with mock.patch.object(cli, "running_ids", lambda *a: {"x", "y"}):
+            self.assertEqual(self.run_restore({"y": True}, []), 0)
+        self.assertIsNone(self.store.pinned())                   # контроль: x работает — снимок восстановлен
+
+    def test_nothing_to_open_does_not_claim_that_busy_sessions_work(self):
+        for sid in ("x", "y"):
+            mark(self.paths, sid, ProcFS())
+        self.assertEqual(self.run_restore({}, []), 0)
+        self.assertEqual(self.plans, [])
+        self.assertIn("заняты другим процессом", self.out)
+        with mock.patch.object(cli, "running_ids", lambda *a: {"x", "y"}):
+            self.run_restore({}, [])
+        self.assertIn("все сессии из снимка уже работают", self.out)
+
+    def test_no_manual_command_for_a_session_open_elsewhere(self):
+        self.assertEqual(self.run_restore({"x": False, "y": True}, []), 3)
+        self.assertIn("claude --resume x", self.out)             # контроль: нигде не открыта
+        cli.launch = lambda paths, plan, bus, **kw: mark(self.paths, "x", ProcFS()) or [
+            {"window": 0, "service": "new", "problems": []}]
+        self.assertEqual(self.run_restore({"x": False, "y": True}, []), 3)
+        self.assertNotIn("claude --resume x", self.out)
+        self.assertIn("claude-tabs take", self.out)
+
     def test_unknown_attachment_keeps_snapshot_offered(self):
         self.run_restore({"x": True, "y": True}, None)
         self.assertNotIn(self.entry.id, self.store.resolved())
@@ -135,7 +170,6 @@ class PromptConsentTest(unittest.TestCase):
 
     def click_restore(self, before_click):
         import types
-        from unittest import mock
         from claude_tabs import prompt
         shown = []
 

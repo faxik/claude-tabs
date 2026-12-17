@@ -1,11 +1,13 @@
 import json
+import os
 import unittest
 from unittest import mock
 
+from claude_tabs import sessions
 from claude_tabs.common import FileLock, Paths
-from claude_tabs.procfs import ProcFS, live_sessions
-from claude_tabs.sessions import (KEEP_CLOSED, ClaimError, Place, Record, Sessions, claim_session,
-                                  read_records, refresh_records, save_record)
+from claude_tabs.procfs import ProcFS
+from claude_tabs.sessions import (KEEP_CLOSED, ClaimError, Place, Record, Sessions, SessionState, claim, mark,
+                                  read_records, refresh_records, running_ids, save_record)
 from claude_tabs.snapshot import build_snapshot, composition
 from tests.fakes import FakeSystem
 from tests.test_mapping import tab
@@ -37,34 +39,209 @@ class Base(unittest.TestCase):
         return rec
 
     def snap(self, tabs=None):
-        live = live_sessions(self.fs.sessions, self.proc)
         windows = [{"service": "k", "window": "/Windows/1", "current": "1", "tabs": tabs or [tab("1", 100)]}]
-        return build_snapshot(windows, live, self.proc, self.proc.ppid_map(), "boot-now", 1.0,
-                              guests=self.look().guests())
+        look = self.look()
+        return build_snapshot(windows, look, self.proc.ppid_map(), 1.0, guests=look.guests())
 
 
 class ClaimTest(Base):
     def test_lock_failure_is_a_refusal_not_a_success(self):
         with mock.patch.object(FileLock, "acquire", lambda self, *a, **k: False):
             with self.assertRaises(ClaimError):
-                claim_session(self.paths, "S", self.proc, my_pid=100)
+                mark(self.paths, "S", self.proc, pid=100)
         self.assertFalse((self.paths.state_dir / "session-locks" / "S.json").exists())
 
     def test_mark_of_another_boot_does_not_hold(self):
-        self.assertIsNone(claim_session(self.paths, "S", self.proc, my_pid=100))
+        self.assertIsNone(mark(self.paths, "S", self.proc, pid=100))
         marker = self.paths.state_dir / "session-locks" / "S.json"
         data = json.loads(marker.read_text())
         self.assertEqual(data["boot_id"], "boot-now")
-        self.assertEqual(claim_session(self.paths, "S", self.proc, my_pid=50), 100)   # контроль: держит
+        self.assertEqual(mark(self.paths, "S", self.proc, pid=50), 100)   # контроль: держит
         marker.write_text(json.dumps({**data, "boot_id": "boot-old"}))
-        self.assertIsNone(claim_session(self.paths, "S", self.proc, my_pid=50))
+        self.assertIsNone(mark(self.paths, "S", self.proc, pid=50))
+
+
+class OpenHereTest(Base):
+    """«Можно ли открыть эту сессию здесь»: claim отвечает тому, кто спрашивает, open_ids — плану."""
+
+    def setUp(self):
+        super().setUp()
+        self.me = os.getpid()
+        self.fs.process(self.me, 100, ["python3", "claude-tabs", "run-tab"], start=900)
+
+    def registered(self):
+        self.fs.process(200, 100, ["claude"], start=5)
+        self.fs.session(200, "S", start=5)
+
+    def registered_with_its_own_mark(self):
+        self.registered()
+        mark(self.paths, "S", self.proc, pid=200)
+
+    def twice(self):
+        self.registered()
+        self.fs.process(300, 1, ["claude", "-r", "S"], start=6)
+
+    def launching(self):
+        self.fs.process(200, 100, ["claude"], start=5)
+        mark(self.paths, "S", self.proc, pid=200)
+
+    def by_hand(self):
+        self.fs.process(300, 1, ["claude", "--resume", "S"], start=5)
+
+    def closing_over_its_child(self):
+        """Ушла из реестра, но ещё пишет журнал; под ней работает Claude, запущенный ею без оболочки."""
+        self.launching()
+        self.fs.process(201, 200, ["claude", "-p", "x"], start=6)
+        self.fs.session(201, "child", start=6)
+
+    def script_with_another_claude(self):
+        """Скрипт держит S и ещё не дошёл до её запуска, а пока запустил другой Claude."""
+        self.fs.process(200, 1, ["/bin/bash", "/home/u/bin/my-claude"], start=5)
+        mark(self.paths, "S", self.proc, pid=200)
+        self.fs.process(201, 200, ["claude", "-p", "x"], start=6)
+        self.fs.session(201, "helper", start=6)
+
+    def cleared(self):
+        self.launching()
+        self.fs.session(200, "NEW", start=5)
+
+    def nobody(self):
+        pass
+
+    def dead_mark(self):
+        self.launching()
+        self.fs.kill(200)
+
+    def closed_with_a_record(self):
+        self.record()
+
+    def test_plan_and_gate_give_the_same_right_answer(self):
+        busy = {self.registered: ("running", 200), self.registered_with_its_own_mark: ("running", 200),
+                self.twice: ("double", 200), self.launching: ("moving", 200), self.by_hand: ("moving", 300),
+                self.closing_over_its_child: ("moving", 200), self.script_with_another_claude: ("moving", 200),
+                self.cleared: ("moving", 200)}
+        free = (self.nobody, self.dead_mark, self.closed_with_a_record)
+        for arrange in (*busy, *free):
+            with self.subTest(arrange.__name__):
+                self.tearDown()
+                self.setUp()
+                arrange()
+                planned = "S" in self.look().open_ids()
+                seen = self.look().state("S")                      # ответ постороннему: список take
+                self.assertEqual((seen.kind, seen.pid), busy.get(arrange, ("closed", None)))
+                got = claim(self.paths, self.proc, "S")
+                self.assertEqual(planned, arrange in busy)
+                self.assertEqual((got.kind, got.pid), busy.get(arrange, ("mine", self.me)))
+
+    def test_own_mark_does_not_stop_own_start_but_stops_others(self):
+        for _ in range(2):                                        # повторный вызов — перепроверка
+            self.assertEqual(claim(self.paths, self.proc, "S").kind, "mine")
+        self.assertIn("S", self.look().open_ids())
+        self.assertEqual(self.look().state("S", me=100), SessionState("moving", pid=self.me))
+
+    def test_own_mark_does_not_hide_a_copy_started_by_hand(self):
+        self.assertEqual(claim(self.paths, self.proc, "S").kind, "mine")
+        self.by_hand()
+        self.assertEqual(claim(self.paths, self.proc, "S"), SessionState("moving", pid=300))
+        self.fs.session(300, "S", start=5)
+        self.assertEqual(claim(self.paths, self.proc, "S").kind, "running")
+
+    def test_copy_started_by_the_name_from_the_plan(self):
+        """Обычную сессию, которую никуда не забирали, программа по названию не знает — знает план."""
+        self.fs.process(300, 1, ["claude", "--resume", "Почта"], start=5)
+        self.assertEqual(claim(self.paths, self.proc, "S", name="Почта"), SessionState("moving", pid=300))
+        self.assertEqual(claim(self.paths, self.proc, "S", name="Другая").kind, "mine")
+
+    def test_holder_gone_between_the_mark_and_the_reading_is_still_a_refusal(self):
+        self.launching()
+        real = Sessions
+
+        def late(*a):
+            self.fs.kill(200)
+            return real(*a)
+        with mock.patch.object(sessions, "Sessions", late):
+            self.assertEqual(claim(self.paths, self.proc, "S"), SessionState("moving", pid=200))
+
+    def test_unknown_caller_is_an_error(self):
+        self.fs.kill(self.me)
+        with self.assertRaises(ClaimError):
+            claim(self.paths, self.proc, "S")
+
+    def test_registered_is_a_narrower_question(self):
+        self.launching()
+        self.fs.process(300, 1, ["claude", "--resume", "T"], start=5)
+        self.assertEqual(running_ids(self.paths, self.proc), set())
+        self.assertEqual(self.look().open_ids(), {"S", "T"})
+        self.fs.session(200, "S", start=5)
+        self.assertEqual(running_ids(self.paths, self.proc), {"S"})
+        self.fs.process(301, 1, ["claude", "--resume", "S"], start=5)     # открыта дважды — всё равно в реестре
+        self.assertEqual(running_ids(self.paths, self.proc), {"S"})
+
+
+class FlagsTest(Base):
+    """Ключи запуска — из верхнего процесса непрерывной цепочки Claude, для всех одинаково."""
+
+    def everywhere(self, sid="S"):
+        """Ключи одной сессии: в снимке и в записи переноса."""
+        s = self.look()
+        session = next(x for x in s.live if x.session_id == sid)
+        shown = [t["flags"] for t in self.snap()["windows"][0]["tabs"] if t.get("session_id") == sid]
+        refresh_records(self.paths, self.proc, set(), now=2000.0)
+        return [s.flags(session)[0], *shown, read_records(self.paths)[sid].flags]
+
+    def test_wrapper_of_the_same_copy(self):
+        self.record()
+        self.fs.process(200, 100, ["claude", "--model", "sonnet"], start=5)
+        self.fs.process(201, 200, ["/x/claude/versions/2.1.346"], start=6)
+        self.fs.session(201, "S", start=6)
+        self.assertEqual(self.everywhere(), [["--model", "sonnet"]] * 3)
+
+    def test_wrapper_that_is_the_tab_itself(self):
+        self.record()
+        self.fs.process(120, 50, ["claude", "--model", "sonnet"], start=5)
+        self.fs.process(121, 120, ["/x/claude/versions/2.1.346"], start=6)
+        self.fs.session(121, "S", start=6)
+        pane = self.snap([tab("1", 120)])["windows"][0]["tabs"][0]
+        self.assertEqual((pane["session_id"], pane["flags"]), ("S", ["--model", "sonnet"]))
+
+    def test_claude_started_by_a_command_of_a_closing_session_gets_nothing_from_it(self):
+        self.record()
+        self.fs.process(200, 100, ["claude", "--dangerously-skip-permissions"], start=5)   # закрывается
+        self.fs.process(201, 200, ["/usr/bin/zsh", "-c", "claude"], start=6)
+        self.fs.process(202, 201, ["claude", "--verbose"], start=7)
+        self.fs.session(202, "S", start=7)
+        self.assertEqual(self.everywhere(), [["--verbose"]] * 3)
+
+    def test_process_gone_after_the_reading_does_not_erase_flags(self):
+        self.record()
+        self.fs.process(301, 1, ["claude", "--model", "sonnet"], start=5)
+        self.fs.session(301, "S", start=5)
+        look = self.look()
+        self.fs.kill(301)
+        self.assertEqual(look.flags(look.live[0])[0], ["--model", "sonnet"])
+        refresh_records(self.paths, self.proc, set(), now=2000.0, look=look)
+        self.assertEqual(read_records(self.paths)["S"].flags, ["--model", "sonnet"])
+
+    def test_unreadable_command_line_keeps_the_recorded_flags(self):
+        self.record()
+        self.fs.process(301, 1, ["claude"], start=5)
+        self.fs.session(301, "S", start=5)
+        left = [1]
+
+        class Dying(ProcFS):                                       # завершился между чтением реестра и /proc
+            def cmdline(self, pid):
+                return super().cmdline(pid) if pid != 301 or left and left.pop() else []
+        look = Sessions(self.paths, Dying(self.fs.proc))
+        self.assertIsNone(look.flags(look.live[0]))
+        refresh_records(self.paths, self.proc, set(), now=2000.0, look=look)
+        self.assertEqual(read_records(self.paths)["S"].flags, ["--model", "opus"])
 
 
 class StateTest(Base):
     def test_moving_while_mark_holder_alive_then_closed(self):
         self.record()
         self.fs.process(200, 100, ["claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
+        mark(self.paths, "S", self.proc, pid=200)
         self.assertEqual(self.look().moving(), {"S": 200})          # в реестре нет, процесс жив
         self.assertIn("S", self.look().open_ids())
         self.assertEqual(self.look().closed(), [])
@@ -80,17 +257,16 @@ class StateTest(Base):
         """/clear: тот же процесс, другой идентификатор — старый не «в пути», а запись — нового."""
         self.record()
         self.fs.process(200, 1, ["claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
+        mark(self.paths, "S", self.proc, pid=200)
         self.fs.session(200, "NEW", start=5)
         look = self.look()
         self.assertEqual(look.moving(), {})
-        self.assertNotIn("S", look.open_ids())
         self.assertEqual(look.record_of(look.live[0]).session_id, "S")
 
     def test_nested_claude_does_not_steal_the_record(self):
         self.record()
         self.fs.process(200, 1, ["claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
+        mark(self.paths, "S", self.proc, pid=200)
         self.fs.session(200, "NEW", start=5)
         self.fs.process(201, 200, ["zsh"])
         self.fs.process(202, 201, ["claude"], start=6)
@@ -102,7 +278,7 @@ class StateTest(Base):
     def test_wrapper_over_new_id_is_the_same_session(self):
         self.record()
         self.fs.process(200, 1, ["claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
+        mark(self.paths, "S", self.proc, pid=200)
         self.fs.process(201, 200, ["/x/claude/versions/2.1.346"], start=6)
         self.fs.session(201, "NEW", start=6)
         look = self.look()
@@ -112,7 +288,7 @@ class StateTest(Base):
         """Запущенный командой сессии claude -p не наследует её запись, пока она закрывается."""
         self.record()
         self.fs.process(200, 1, ["claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
+        mark(self.paths, "S", self.proc, pid=200)
         self.fs.process(201, 200, ["/usr/bin/zsh", "-c", "claude -p"])
         self.fs.process(202, 201, ["claude", "-p", "x"], start=6)
         self.fs.session(202, "INNER", start=6)
@@ -148,7 +324,7 @@ class StateTest(Base):
         """Запуск через свой скрипт: bash → timeout → claude; после /clear запись идёт за ним."""
         self.record()
         self.fs.process(200, 1, ["/bin/bash", "/home/u/bin/my-claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
+        mark(self.paths, "S", self.proc, pid=200)
         self.fs.process(201, 200, ["timeout", "8h", "claude"], start=6)
         self.fs.process(202, 201, ["claude"], start=7)
         self.fs.session(202, "NEW", start=7)
@@ -158,7 +334,7 @@ class StateTest(Base):
     def test_script_launcher_does_not_hold_a_nested_claude(self):
         self.record()
         self.fs.process(200, 1, ["/bin/bash", "/home/u/bin/my-claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
+        mark(self.paths, "S", self.proc, pid=200)
         self.fs.process(201, 200, ["claude"], start=6)                              # сама сессия, закрывается
         self.fs.process(202, 201, ["/usr/bin/zsh", "-c", "claude -p"], start=7)
         self.fs.process(203, 202, ["claude", "-p", "x"], start=8)
@@ -179,16 +355,16 @@ class StateTest(Base):
     def test_mark_of_the_same_copy_can_be_replaced(self):
         self.fs.process(200, 100, ["claude"], start=5)
         self.fs.process(201, 200, ["claude"], start=6)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
-        self.assertEqual(claim_session(self.paths, "S", self.proc, my_pid=201), 200)
-        self.assertIsNone(claim_session(self.paths, "S", self.proc, my_pid=201, replace={200, 201}))
-        self.assertEqual(self.look()._holders, {"S": 201})
+        mark(self.paths, "S", self.proc, pid=200)
+        self.assertEqual(mark(self.paths, "S", self.proc, pid=201), 200)
+        self.assertIsNone(mark(self.paths, "S", self.proc, pid=201, replace={200, 201}))
+        self.assertEqual(self.look().state("S"), SessionState("moving", pid=201))
 
     def test_claude_started_directly_by_claude_is_not_the_held_one(self):
         """Ближайший Claude под держателем — его сессия, а не тот, что запущен им самим."""
         self.record()
         self.fs.process(200, 1, ["claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=200)
+        mark(self.paths, "S", self.proc, pid=200)
         self.fs.session(200, "NEW", start=5)
         self.fs.process(201, 200, ["claude", "-p", "x"], start=6)
         self.fs.session(201, "deep", start=6)
@@ -268,7 +444,7 @@ class OverlayTest(Base):
     def test_moving_session_is_written_from_the_record(self):
         self.record()
         self.fs.process(400, 1, ["python3", "claude-tabs", "take"], start=9)
-        claim_session(self.paths, "S", self.proc, my_pid=400)
+        mark(self.paths, "S", self.proc, pid=400)
         pane = self.snap()["windows"][0]["tabs"][0]
         self.assertEqual((pane["kind"], pane["session_id"], pane["flags"], pane["status"], pane["cwd"]),
                          ("claude", "S", ["--model", "opus"], "moving", "/w"))
@@ -314,13 +490,27 @@ class RefreshTest(Base):
     def test_new_id_takes_over_record_and_mark(self):
         self.record()
         self.fs.process(301, 1, ["claude"], start=5)
-        claim_session(self.paths, "S", self.proc, my_pid=301)
+        mark(self.paths, "S", self.proc, pid=301)
         self.fs.session(301, "NEW", start=5)
         recs = self.refresh()
         self.assertEqual(list(recs), ["NEW"])
         self.assertEqual(recs["NEW"].place, Place("boot-now", 100, "11"))
         (self.fs.sessions / "301.json").unlink()                 # закрывается: держит отметка нового имени
         self.assertEqual(self.look().moving().get("NEW"), 301)
+
+    def test_exact_record_wins_over_the_inherited_one(self):
+        """Записи есть и у прежнего, и у нового идентификатора: процессу принадлежит точная."""
+        for order in (("S", "NEW"), ("NEW", "S")):
+            with self.subTest(order):
+                self.paths.taken_file.unlink(missing_ok=True)
+                for sid in order:
+                    self.record(sid, title_override=sid)
+                if not (self.fs.proc / "301").exists():
+                    self.fs.process(301, 1, ["claude"], start=5)
+                    self.fs.session(301, "NEW", start=5)
+                    mark(self.paths, "S", self.proc, pid=301)
+                self.assertEqual(self.look().record_of(self.look().live[0]).title, "NEW")
+                self.assertEqual({sid: r.title for sid, r in self.refresh().items()}, {"S": "S", "NEW": "NEW"})
 
     def test_flags_follow_the_running_copy(self):
         self.record()
@@ -330,9 +520,9 @@ class RefreshTest(Base):
 
     def test_stale_marks_are_pruned(self):
         marks = self.paths.state_dir / "session-locks"
-        claim_session(self.paths, "old", self.proc, my_pid=100)
-        claim_session(self.paths, "fresh", self.proc, my_pid=100)
-        claim_session(self.paths, "alive", self.proc, my_pid=100)
+        mark(self.paths, "old", self.proc, pid=100)
+        mark(self.paths, "fresh", self.proc, pid=100)
+        mark(self.paths, "alive", self.proc, pid=100)
         for sid, at in (("old", 0.0), ("fresh", 2000.0 - 60)):
             data = json.loads((marks / f"{sid}.json").read_text())
             (marks / f"{sid}.json").write_text(json.dumps({**data, "pid": 999, "at": at}))

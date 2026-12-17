@@ -17,7 +17,7 @@ from .programs import EXAMPLE, annotate, load_rules, program_line, read_machine_
 from .restore import (build_plan, launch, manual_command, plan_claude_tabs, program_argv, run_tab,
                       settle_check, tab_dir, verify)
 from .layout import leaves
-from .sessions import Sessions, refresh_records
+from .sessions import Sessions, refresh_records, running_ids
 from .snapshot import claude_tabs, observe, window_tabs
 from .store import Store, choose, is_resolved, restorable
 
@@ -53,10 +53,14 @@ def _live_ids(paths: Paths, proc: ProcFS) -> set[str]:
     return Sessions(paths, proc).open_ids()
 
 
+def _tab_name(t: dict) -> str:
+    return plain(t.get("title") or t.get("name") or t["session_id"])
+
+
 def _observe(paths: Paths, proc: ProcFS, look: Sessions | None = None) -> dict:
     """Что открыто сейчас; забранные в другой терминал сессии — в своих прежних вкладках."""
     look = look or Sessions(paths, proc)
-    return observe(KonsoleBus(), proc, paths.sessions_dir, guests=look.guests())
+    return observe(KonsoleBus(), look, guests=look.guests())
 
 
 def _annotate(snap: dict, proc: ProcFS, paths: Paths, rules=None):
@@ -365,7 +369,9 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
               + (f" и запустить {plural(len(progs), 'программу', 'программы', 'программ')} в оболочках." if progs else "."))
         _print_plan(plan)
         if not plan["windows"]:
-            print("\nОткрывать нечего: все сессии из снимка уже работают.")
+            idle = {t["session_id"] for t in plan["skipped"]} - running_ids(paths, proc)
+            print("\nОткрывать нечего: " + ("остальные сессии из снимка сейчас заняты другим процессом (открываются или "
+                  "закрываются)." if idle else "все сессии из снимка уже работают."))
             return 0
         if dry_run:
             print("\nЭто только план (--dry-run); ничего не открыто.")
@@ -394,13 +400,16 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
         unsettled = settle_check(paths, plan, launched, bus, proc)
         if unsettled is not None:
             failed += [t for t in unsettled if t not in failed]
+        # «Уже открытую» план пропустил, но она могла только запускаться и не открыться.
+        seen = running_ids(paths, proc) | {t["session_id"] for t in plan_claude_tabs(plan)}
+        pending = [t for t in plan["skipped"] if t["session_id"] not in seen]
         ok = n - len(failed)
         LOG.info("восстановление %s: запущено %s из %s", plan["id"], ok, n)
         print(f"\nЗапущено {ok} из {n}.")
         for info in launched:
             for problem in info.get("problems", []):
                 print(f"  окно {info['window'] + 1}: {problem}.")
-        if not failed and unsettled is not None:
+        if not failed and not pending and unsettled is not None:
             done = [entry.id] + ([choice.base.id] if pinned and choice.base else [])
             store.mark_resolved(done, "restored")
             pin = store.pinned()
@@ -418,12 +427,19 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
             print("Снимок остаётся предложенным. Когда причина устранена, откройте недостающее командой\n"
                   f"  {retry}\n"
                   "(откроется только то, что ещё не работает; оболочки второй раз не открываются).")
+        for t in pending:
+            print(f"  «{_tab_name(t)}» я не открывал: когда я начинал, она была занята другим процессом, а сейчас не работает.")
+        busy = _live_ids(paths, proc) if failed else set()
         for t in failed:
-            print(f"  не запустилась «{t.get('title') or t.get('name') or t['session_id']}»; посмотрите её вкладку или вручную:\n"
+            if t["session_id"] in busy:   # claude --resume открыл бы вторую копию
+                print(f"  «{_tab_name(t)}» открыта или ещё запускается, но не закрепилась в своей вкладке; "
+                      "второй раз её не открывайте. Найти и забрать: claude-tabs take")
+                continue
+            print(f"  не запустилась «{_tab_name(t)}»; посмотрите её вкладку или вручную:\n"
                   f"    {manual_command(t)}")
         if from_prompt:
             from .prompt import notify_result
-            notify_result(f"Открыто {ok} из {n} сессий Claude." + (" Подробности: claude-tabs status." if failed else ""))
+            notify_result(f"Открыто {ok} из {n} сессий Claude." + (" Подробности: claude-tabs status." if failed or pending else ""))
         return 0 if not failed else 3
     finally:
         lock.release()

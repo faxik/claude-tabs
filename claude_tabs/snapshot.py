@@ -5,12 +5,11 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .claude_args import filter_flags
 from .common import LOG
 from .konsole import DBusError, KonsoleBus
 from .layout import LayoutError, leaves, normalize_percents, pair_window, parse_hierarchy, unwrap
-from .procfs import ClaudeSession, ProcFS, live_sessions, looks_like_claude
-from .sessions import Guest
+from .procfs import ClaudeSession, ProcFS
+from .sessions import Guest, Sessions
 
 SNAPSHOT_VERSION = 2  # 2: деление экрана (поле layout окна), панели в наглядном порядке
 
@@ -19,7 +18,6 @@ SNAPSHOT_VERSION = 2  # 2: деление экрана (поле layout окна
 class Candidate:
     session: ClaudeSession
     chain: list[int] = field(default_factory=list)  # от процесса сессии вверх, без процесса вкладки
-    tab_pid: int = 0
     guest: Guest | None = None  # сессия забрана в другой терминал, здесь — её место
 
 
@@ -58,7 +56,7 @@ def assign_sessions(live: list[ClaudeSession], tab_pids: set[int],
             outside.append(s)
             continue
         LOG.debug("привязка: сессия %s (процесс %s) → вкладка с процессом %s, цепочка %s", s.session_id, s.pid, found, chain)
-        by_tab.setdefault(found, []).append(Candidate(s, chain, found))
+        by_tab.setdefault(found, []).append(Candidate(s, chain))
     return by_tab, outside
 
 
@@ -78,27 +76,18 @@ def pick_for_tab(cands: list[Candidate], fg_pid: int) -> tuple[Candidate, list[C
     return ordered[0], ordered[1:]
 
 
-def _topmost_claude(cand: Candidate, proc: ProcFS) -> int:
-    """Процесс, который набрал человек: самый верхний похожий на Claude в цепочке."""
-    seq = cand.chain or [cand.session.pid]
-    for pid in reversed(seq):
-        if looks_like_claude(proc.cmdline(pid)):
-            return pid
-    return cand.session.pid
-
-
-def _claude_tab(cand: Candidate, tab: dict, proc: ProcFS, extra: bool) -> dict:
+def _claude_tab(cand: Candidate, tab: dict, look: Sessions, extra: bool) -> dict:
     s, guest = cand.session, cand.guest
     if guest and guest.flags is not None:
         flags = guest.flags
     else:
-        flags = filter_flags(proc.cmdline(_topmost_claude(cand, proc)), s.cwd)
+        flags = (look.flags(s) or ([], []))[0]
     title = "" if extra else tab.get("title", "")
     pane = {
         "kind": "claude",
         "session_id": s.session_id,
         "cwd": s.cwd,
-        "shell_cwd": proc.cwd(tab["shell_pid"]),
+        "shell_cwd": look.proc.cwd(tab["shell_pid"]),
         "name": s.name,
         "status": s.status,
         "title": guest.title if guest else title,
@@ -137,7 +126,7 @@ def _shell_tab(tab: dict, proc: ProcFS) -> dict:
 
 
 def _seat_guests(by_tab: dict[int, list[Candidate]], outside: list[ClaudeSession], tab_pids: set[int],
-                 guests, proc: ProcFS, ppid: dict[int, int]) -> list[ClaudeSession]:
+                 guests, look: Sessions) -> list[ClaudeSession]:
     """Посадить забранные сессии в их прежние вкладки. Возвращает тех, кто
     остался вне Konsole. Сессия, уже привязанная к вкладке по процессам, сидит
     там, где живёт, — её запись ни на что не влияет."""
@@ -150,19 +139,16 @@ def _seat_guests(by_tab: dict[int, list[Candidate]], outside: list[ClaudeSession
         session = next((s for s in outside if s.session_id == sid), g.session)
         outside = [s for s in outside if s.session_id != sid]
         LOG.debug("привязка: сессия %s забрана в другой терминал, её место — вкладка с процессом %s", sid, g.shell_pid)
-        # Цепочка — сам Claude и обёртки над ним: флаги бывают у обёртки.
-        chain = [session.pid]
-        while ppid.get(chain[-1], 0) > 1 and looks_like_claude(proc.cmdline(ppid[chain[-1]])):
-            chain.append(ppid[chain[-1]])
-        by_tab.setdefault(g.shell_pid, []).append(Candidate(session, chain, g.shell_pid, guest=g))
+        by_tab.setdefault(g.shell_pid, []).append(Candidate(session, look.chain(session), guest=g))
     return outside
 
 
-def build_snapshot(raw_windows: list[dict], live: list[ClaudeSession], proc: ProcFS,
-                   ppid: dict[int, int], boot_id: str, now: float, guests=()) -> dict:
+def build_snapshot(raw_windows: list[dict], look: Sessions, ppid: dict[int, int], now: float, guests=()) -> dict:
+    """ppid — дерево процессов, прочитанное после опроса Konsole: сессия, которая
+    завершилась за время опроса, во вкладке уже не числится."""
     tab_pids = {t["shell_pid"] for w in raw_windows for t in w["tabs"]}
-    by_tab, outside = assign_sessions(live, tab_pids, ppid)
-    outside = _seat_guests(by_tab, outside, tab_pids, guests, proc, ppid)
+    by_tab, outside = assign_sessions(look.live, tab_pids, ppid)
+    outside = _seat_guests(by_tab, outside, tab_pids, guests, look)
     windows = []
     for w in raw_windows:
         tabs: list[dict] = []
@@ -173,12 +159,12 @@ def build_snapshot(raw_windows: list[dict], live: list[ClaudeSession], proc: Pro
             cands = by_tab.get(t["shell_pid"], [])
             if cands:
                 primary, extras = pick_for_tab(cands, t.get("fg_pid", 0))
-                tabs.append(_claude_tab(primary, t, proc, extra=False))
+                tabs.append(_claude_tab(primary, t, look, extra=False))
                 for c in extras:
                     LOG.debug("привязка: под вкладкой %s ещё сессия %s — будет отдельной вкладкой", t["konsole_session"], c.session.session_id)
-                    tabs.append(_claude_tab(c, t, proc, extra=True))
+                    tabs.append(_claude_tab(c, t, look, extra=True))
             else:
-                tabs.append(_shell_tab(t, proc))
+                tabs.append(_shell_tab(t, look.proc))
         windows.append({"service": w["service"], "window": w["window"],
                         "konsole_start": w.get("konsole_start"),
                         "current_index": current_index, "tabs": tabs,
@@ -186,7 +172,7 @@ def build_snapshot(raw_windows: list[dict], live: list[ClaudeSession], proc: Pro
     return {
         "version": SNAPSHOT_VERSION,
         "taken_at": now,
-        "boot_id": boot_id,
+        "boot_id": look.boot_id,
         "windows": windows,
         "outside": [{"session_id": s.session_id, "cwd": s.cwd, "name": s.name, "kind": s.kind,
                      "job_id": s.job_id, "status": s.status, "pid": s.pid} for s in outside],
@@ -257,14 +243,15 @@ def read_window(bus: KonsoleBus, service: str, window: str) -> dict:
             "tabs": [bus.session_info(service, s) for s in sessions]}
 
 
-def observe(bus: KonsoleBus, proc: ProcFS, sessions_dir: Path, now: float | None = None, guests=()) -> dict:
+def observe(bus: KonsoleBus, look: Sessions, now: float | None = None, guests=()) -> dict:
     """Снять снимок с живой системы. Любая ошибка D-Bus поднимается наверх:
     неполный снимок не записывается (иначе непрочитанная вкладка выглядела бы
-    обычной оболочкой и сессия Claude пропала бы из снимка). guests — сессии,
+    обычной оболочкой и сессия Claude пропала бы из снимка). look — свежее
+    чтение: сессии берутся из него, а не читаются ещё раз. guests — сессии,
     забранные в другой терминал (sessions.Sessions.guests): они записываются в
     свои прежние вкладки."""
     now = time.time() if now is None else now
-    live = live_sessions(sessions_dir, proc)
+    proc = look.proc
     raw_windows = []
     for service in bus.services():
         try:
@@ -275,7 +262,7 @@ def observe(bus: KonsoleBus, proc: ProcFS, sessions_dir: Path, now: float | None
             raw = read_window(bus, service, window)
             raw["konsole_start"] = st.start if st else None
             raw_windows.append(raw)
-    return build_snapshot(raw_windows, live, proc, proc.ppid_map(), proc.boot_id(), now, guests=guests)
+    return build_snapshot(raw_windows, look, proc.ppid_map(), now, guests=guests)
 
 
 def window_tabs(w: dict) -> list[list[dict]]:

@@ -11,7 +11,10 @@
 
 Состояние нигде не хранится, а выводится: «работает» — есть в реестре; «в
 пути» — в реестре нет, но процесс из отметки жив (закрывается или
-запускается); «закрыта» — ни того, ни другого.
+запускается) либо её называет в командной строке Claude, которого в реестре
+ещё нет; «закрыта» — ничего из этого.
+
+Открыть сессию здесь можно, только если claim ответил «mine».
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .claude_args import DROP_REQUIRED_VALUE, VALUE_FLAGS, VARIADIC_FLAGS, filter_flags
+from .claude_args import DROP_REQUIRED_VALUE, VALUE_FLAGS, VARIADIC_FLAGS, split_flags
 from .common import LOG, FileLock, Paths, atomic_write_json
 from .procfs import ClaudeSession, ProcFS, live_sessions, looks_like_claude
 
@@ -34,11 +37,13 @@ class ClaimError(RuntimeError):
     """Отметку запуска поставить не удалось: кто держит сессию, неизвестно."""
 
 
-def claim_session(paths: Paths, sid: str, proc: ProcFS, my_pid: int | None = None, replace=()) -> int | None:
-    """Записать отметку запуска сессии. Возвращает номер процесса, который уже
-    запускает её (тогда отметка не пишется), или None. replace — процессы,
-    чью отметку можно переписать: та же копия Claude (обёртка и сам Claude)."""
-    my_pid = os.getpid() if my_pid is None else my_pid
+def mark(paths: Paths, sid: str, proc: ProcFS, pid: int | None = None, replace=()) -> int | None:
+    """Записать отметку: сессию держит процесс pid (по умолчанию — этот).
+    Возвращает номер живого процесса, который держит её уже (тогда отметка не
+    пишется), или None. Живой держит, даже если в реестре у него другая сессия.
+    replace — процессы, чью отметку можно переписать: та же копия Claude
+    (обёртка и сам Claude). Открывать сессию по одной отметке нельзя — см. claim."""
+    pid = os.getpid() if pid is None else pid
     folder = _marks_dir(paths)
     guard = FileLock(folder / f"{sid}.lock")  # дескриптор не наследуется (PEP 446)
     if not guard.acquire(timeout=5):
@@ -47,16 +52,27 @@ def claim_session(paths: Paths, sid: str, proc: ProcFS, my_pid: int | None = Non
         marker = folder / f"{sid}.json"
         try:
             holder = _mark_holder(json.loads(marker.read_text()), proc)
-            if holder is not None and holder != my_pid and holder not in replace:
+            if holder is not None and holder != pid and holder not in replace:
                 return holder
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        mine = proc.stat(my_pid)
-        atomic_write_json(marker, {"pid": my_pid, "start": mine.start if mine else None, "at": time.time(),
-                                   "boot_id": proc.boot_id()})
+        mine = proc.stat(pid)
+        if mine is None:
+            raise ClaimError(f"процесса {pid}, который должен держать сессию {sid}, уже нет")
+        atomic_write_json(marker, {"pid": pid, "start": mine.start, "at": time.time(), "boot_id": proc.boot_id()})
         return None
     finally:
         guard.release()
+
+
+@dataclass(frozen=True)
+class SessionState:
+    """Что с сессией. kind: running — работает; double — открыта дважды или вторая
+    копия запускается; moving — закрывается или запускается; mine — держит тот,
+    кто спросил, и больше никто; closed — никто. pid — процесс, который держит."""
+    kind: str
+    session: ClaudeSession | None = None   # работающая копия (только running)
+    pid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -196,12 +212,14 @@ def named_session(argv: list[str]) -> str | None:
 
 
 class Sessions:
-    """Одно чтение реестра Claude, отметок запуска и записей переноса."""
+    """Одно чтение реестра Claude, отметок запуска, записей переноса и командных
+    строк. Само не обновляется: чтобы узнать, что изменилось, его создают заново."""
 
     def __init__(self, paths: Paths, proc: ProcFS):
         self.paths, self.proc = paths, proc
         self.live = live_sessions(paths.sessions_dir, proc)
         self.ppid = proc.ppid_map()
+        self._argv = {pid: proc.cmdline(pid) for pid in self.ppid}
         self.boot_id = proc.boot_id()
         self.records = read_records(paths)
         self._live_ids = {s.session_id for s in self.live}
@@ -211,10 +229,16 @@ class Sessions:
         # сессии, которую держит процесс из отметки: идентификатор меняется и
         # внутри одного процесса (/clear), такое видно в истории снимков.
         self._record_by_pid: dict[int, Record] = {}
+        for s in self.live:
+            if s.session_id in self.records:
+                self._record_by_pid[s.pid] = self.records[s.session_id]
         for sid, rec in self.records.items():
-            own = next((s for s in self.live if s.session_id == sid), None) or self._held_by(self._holders.get(sid))
+            own = None if sid in self._live_ids else self._held_by(self._holders.get(sid))
             if own:
                 self._record_by_pid.setdefault(own.pid, rec)
+
+    def _is_claude(self, pid: int) -> bool:
+        return looks_like_claude(self._argv.get(pid, []))
 
     def _read_marks(self) -> dict[str, int]:
         holders = {}
@@ -242,29 +266,47 @@ class Sessions:
         for pid in self.ppid:
             if pid in registered:
                 continue
-            argv = self.proc.cmdline(pid)
-            named = named_session(argv) if looks_like_claude(argv) else None
+            named = named_session(self._argv[pid]) if self._is_claude(pid) else None
             if named and self._held_by(pid) is None:
                 for sid in sorted(by_name.get(named, set()) | {named}):
                     out.setdefault(sid, []).append(pid)
         return out
 
-    def started(self, sid: str) -> list[int]:
-        """Процессы Claude с этой сессией в командной строке, которых нет в реестре."""
-        return list(self._starting.get(sid, []))
+    def state(self, sid: str, me: int | None = None, name: str | None = None) -> SessionState:
+        """Что с сессией для процесса me (None — для постороннего). name — её
+        название, если оно известно спросившему: копию открывают и по нему."""
+        copies = [s for s in self.live if s.session_id == sid]
+        starting = [pid for key in (sid, name) if key for pid in self._starting.get(key, [])]
+        holder = self._holders.get(sid)
+        if len(copies) > 1 or (copies and starting):
+            return SessionState("double", pid=copies[0].pid)
+        if copies:
+            return SessionState("running", copies[0], copies[0].pid)
+        if starting:
+            return SessionState("moving", pid=starting[0])
+        if holder is not None:
+            return SessionState("mine" if holder == me else "moving", pid=holder)
+        return SessionState("closed")
 
-    def top_claude(self, session: ClaudeSession) -> int:
-        """Самый верхний процесс этого Claude: над ним бывает обёртка."""
-        return self.claude_chain(session)[-1]
+    def open_ids(self) -> set[str]:
+        """Что нельзя открывать второй раз: всё, чему state не отвечает «closed»."""
+        return self._live_ids | set(self._starting) | set(self._holders)
 
-    def claude_chain(self, session: ClaudeSession) -> list[int]:
-        """Процесс сессии и обёртки над ним, снизу вверх."""
+    def chain(self, session: ClaudeSession) -> list[int]:
+        """Процесс сессии и обёртки над ним, снизу вверх: похожие на Claude подряд,
+        до первого непохожего. За ним — уже чужой Claude (его команда нас запустила)."""
         chain = [session.pid]
         for pid in self.ancestors(session.pid)[1:]:
-            if not looks_like_claude(self.proc.cmdline(pid)):
+            if not self._is_claude(pid):
                 break
             chain.append(pid)
         return chain
+
+    def flags(self, session: ClaudeSession) -> tuple[list[str], list[str]] | None:
+        """Ключи запуска — переносимые и имена теряющихся — из командной строки,
+        которую набрал человек: верхней в цепочке. None — прочитать её не успели."""
+        argv = self._argv.get(self.chain(session)[-1])
+        return split_flags(argv, session.cwd) if argv else None
 
     def ancestors(self, pid: int) -> list[int]:
         """Процесс и его предки, снизу вверх."""
@@ -281,13 +323,13 @@ class Sessions:
         Claude, запущенный командой сессии (под её оболочкой), — другая сессия."""
         if holder is None:
             return None
-        holder_is_claude = looks_like_claude(self.proc.cmdline(holder))
+        holder_is_claude = self._is_claude(holder)
         found = []
         for s in self.live:
             chain = self.ancestors(s.pid)
             if holder in chain:
                 i = chain.index(holder)
-                between = [looks_like_claude(self.proc.cmdline(p)) for p in chain[1:i]]
+                between = [self._is_claude(p) for p in chain[1:i]]
                 # Под Claude — только его обёртки; под запускающим скриптом — первый Claude.
                 if all(between) if holder_is_claude else not any(between):
                     found.append((i, s))
@@ -297,17 +339,15 @@ class Sessions:
         return self._record_by_pid.get(session.pid)
 
     def moving(self) -> dict[str, int]:
-        """Сессии в пути: идентификатор → процесс, который её закрывает или запускает."""
+        """Сессии в пути — для показа и для их мест в снимке: идентификатор →
+        процесс. Уже, чем open_ids: если держатель работает с другой сессией
+        (/clear), прежняя не «в пути», её запись перешла к новой."""
         out = {sid: pid for sid, pid in self._holders.items()
                if sid not in self._live_ids and self._held_by(pid) is None}
         for sid, pids in self._starting.items():
             if sid not in self._live_ids:
                 out.setdefault(sid, pids[0])
         return out
-
-    def open_ids(self) -> set[str]:
-        """Что нельзя открывать второй раз: работающие сессии и сессии в пути."""
-        return self._live_ids | set(self.moving())
 
     def closed(self) -> list[Record]:
         """Забранные сессии, которые сейчас не работают; недавние раньше."""
@@ -345,6 +385,22 @@ class Sessions:
                                                kind="interactive"), rec.place.shell_pid, rec.title, rec.taken_at,
                                  list(rec.flags)))
         return out
+
+
+def running_ids(paths: Paths, proc: ProcFS) -> set[str]:
+    """Сессии, которые есть в реестре. Дешевле, чем Sessions, и вопрос уже, чем
+    open_ids: сессия в пути сюда не входит — она ещё может не открыться."""
+    return {s.session_id for s in live_sessions(paths.sessions_dir, proc)}
+
+
+def claim(paths: Paths, proc: ProcFS, sid: str, name: str | None = None) -> SessionState:
+    """Поставить отметку от имени этого процесса и посмотреть заново, чья сессия.
+    Открывать её можно, только если ответ — mine. Повторный вызов — перепроверка.
+    ClaimError — узнать не удалось, открывать нельзя."""
+    holder = mark(paths, sid, proc)
+    state = Sessions(paths, proc).state(sid, me=os.getpid(), name=name)
+    # Держатель, не отдавший отметку, мог завершиться, пока мы читали.
+    return SessionState("moving", pid=holder) if state.kind == "closed" else state
 
 
 def prune_marks(paths: Paths, proc: ProcFS, now: float) -> None:
@@ -386,12 +442,13 @@ def refresh_records(paths: Paths, proc: ProcFS, native: set[str], now: float | N
             rec.seen, rec.name, rec.cwd = now, s.name or rec.name, s.cwd or rec.cwd
             # Флаги — как у работающей копии: иначе закрытая сессия открылась бы
             # с ключами, которые с тех пор сняли.
-            rec.flags = filter_flags(proc.cmdline(look.top_claude(s)), s.cwd)
+            flags = look.flags(s)
+            rec.flags = flags[0] if flags else rec.flags
             if s.session_id != sid:
                 LOG.info("перенос: у процесса %s новая сессия %s вместо %s", s.pid, s.session_id, sid)
                 rec.session_id = s.session_id
                 try:
-                    claim_session(paths, s.session_id, proc, my_pid=look._holders.get(sid, s.pid))
+                    mark(paths, s.session_id, proc, pid=look._holders.get(sid, s.pid))
                 except ClaimError as exc:
                     LOG.warning("перенос: %s", exc)
         elif sid in moving:

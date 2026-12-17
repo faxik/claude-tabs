@@ -11,7 +11,8 @@ from unittest import mock
 from claude_tabs import take
 from claude_tabs.common import FileLock, text_width
 from claude_tabs.procfs import ProcFS
-from claude_tabs.sessions import Place, Sessions, claim_session, read_records
+from claude_tabs.sessions import Place, Sessions, mark, read_records
+from claude_tabs.snapshot import observe
 from tests.test_mapping import tab
 from tests.test_sessions import Base
 
@@ -115,8 +116,21 @@ class StateTest(TakeBase):
     def test_moving_session_is_listed_without_konsole(self):
         self.record(sid="S")
         self.fs.process(400, 1, ["python3", "claude-tabs", "take"], start=400)
-        claim_session(self.paths, "S", self.proc, my_pid=400)
+        mark(self.paths, "S", self.proc, pid=400)
         self.assertEqual([(r.session_id, r.state) for r in self.survey(bus=None).rows], [("S", "moving")])
+
+    def test_session_gone_while_konsole_was_answering_is_not_in_its_tab(self):
+        """Опрос Konsole идёт секунды; завершившаяся за это время сессия не считается сидящей во вкладке."""
+        self.claude(201, "S")
+        fs = self.fs
+
+        class Slow(Bus):
+            def session_info(self, service, s):
+                fs.kill(201)
+                return super().session_info(service, s)
+        for bus, kind in ((Bus, "claude"), (Slow, "shell")):
+            snap = observe(bus([tab("1", 100)]), Sessions(self.paths, self.proc))
+            self.assertEqual([t["kind"] for t in snap["windows"][0]["tabs"]], [kind])
 
     def test_double_has_no_number(self):
         self.claude(201, "S")
@@ -247,12 +261,12 @@ class TransferTest(TakeBase):
     def test_state_is_checked_again_right_before_the_signal(self):
         self.claude(201, "S")
         row = self.row()
-        real = claim_session
+        real = mark
 
-        def claim(paths, sid, proc, my_pid=None, **kw):
+        def late(*a, **kw):
             self.fs.session(201, "S", start=201, cwd=str(self.work), status="busy")
-            return real(paths, sid, proc, my_pid=my_pid, **kw)
-        with mock.patch.object(take, "claim_session", claim), self.assertRaises(take.Refused):
+            return real(*a, **kw)
+        with mock.patch.object(take, "mark", late), self.assertRaises(take.Refused):
             self.move(row)
         self.assertEqual(self.log, [])
 
@@ -293,7 +307,7 @@ class TransferTest(TakeBase):
         def restore_starts(pid, start, proc):
             self.fs.kill(pid)
             self.fs.process(450, 100, ["python3", "claude-tabs-tab"], start=450)
-            claim_session(self.paths, "S", self.proc, my_pid=450)
+            mark(self.paths, "S", self.proc, pid=450)
             return True
         with self.assertRaises(take.Refused):
             self.move(self.row(), terminate=restore_starts)
@@ -350,7 +364,7 @@ class TransferTest(TakeBase):
     def test_record_under_the_old_id_is_replaced(self):
         self.record(sid="S")
         self.claude(301, "NEW", parent=1)
-        claim_session(self.paths, "S", self.proc, my_pid=301)
+        mark(self.paths, "S", self.proc, pid=301)
         self.move(self.row("NEW"))
         self.assertEqual(list(read_records(self.paths)), ["NEW"])
 
@@ -438,7 +452,7 @@ class TransferTest(TakeBase):
     def test_new_id_keeps_the_original_tab(self):
         self.record(sid="S")
         self.claude(301, "NEW", parent=1)
-        claim_session(self.paths, "S", self.proc, my_pid=301)
+        mark(self.paths, "S", self.proc, pid=301)
         self.move(self.row("NEW"))
         self.assertEqual(read_records(self.paths)["NEW"].place, Place("boot-now", 100, "11"))
 

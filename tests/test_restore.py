@@ -1,13 +1,13 @@
-import json
 import os
-import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from claude_tabs.common import Paths
 from claude_tabs.procfs import ProcFS
 from claude_tabs.layout import leaves
-from claude_tabs.restore import build_plan, konsole_command, run_tab, save_plan, tab_dir
+from claude_tabs.restore import build_plan, konsole_command, run_tab, save_plan, tab_dir, verify
+from claude_tabs.sessions import mark
 from tests.fakes import FakeSystem
 from tests.test_store import entry
 
@@ -73,12 +73,36 @@ class SettleCheckTest(unittest.TestCase):
         plan = {"windows": [{"tabs": [{"kind": "claude", "session_id": "A"}, {"kind": "claude", "session_id": "B"},
                                       {"kind": "shell", "cwd": "/"}]}]}
         orig = s.observe
-        s.observe = lambda bus, proc, sessions_dir: snap
+        fs = FakeSystem()
+        s.observe = lambda bus, look: snap
         try:
-            paths = Paths(Path("/x"), Path("/y"), Path("/z"))
-            return r.settle_check(paths, plan, launched, bus=object(), proc=None, sleep=lambda x: None)
+            paths = Paths(fs.root / "claude", fs.root / "state", fs.root / "config")
+            return r.settle_check(paths, plan, launched, bus=object(), proc=ProcFS(fs.proc), sleep=lambda x: None)
         finally:
             s.observe = orig
+            fs.close()
+
+    def test_every_attempt_reads_the_registry_anew_and_after_the_pause(self):
+        from claude_tabs import restore as r
+        fs = FakeSystem()
+        fs.process(900, 1, ["claude"], start=42)
+        seen, pauses = [], []
+
+        def sleep(_):
+            pauses.append(1)
+            fs.session(900, f"S{len(pauses)}", start=42)
+
+        def observe(bus, look):
+            seen.append([s.session_id for s in look.live])
+            raise RuntimeError("окно закрылось во время опроса")
+        try:
+            with mock.patch("claude_tabs.snapshot.observe", observe):
+                paths = Paths(fs.root / "claude", fs.root / "state", fs.root / "config")
+                self.assertIsNone(r.settle_check(paths, {"windows": []}, self.launched, bus=object(),
+                                                 proc=ProcFS(fs.proc), sleep=sleep))
+        finally:
+            fs.close()
+        self.assertEqual(seen, [["S1"], ["S2"], ["S3"]])
 
     launched = [{"window": 0, "service": "new", "window_path": "/Windows/1", "pane_sessions": {0: "1", 1: "2", 2: "3"}}]
 
@@ -208,6 +232,7 @@ class RunTabTest(unittest.TestCase):
         ]}]}
         save_plan(self.paths, self.plan)
         self.calls = []
+        self.fs.process(os.getpid(), 1, ["python3", "claude-tabs", "run-tab"], start=900)
         self.old_cwd = os.getcwd()
         self.devnull = open(os.devnull, "w")
 
@@ -216,9 +241,9 @@ class RunTabTest(unittest.TestCase):
         self.devnull.close()
         self.fs.close()
 
-    def run_tab(self, ref):
+    def run_tab(self, ref, sleep=lambda s: None):
         return run_tab(self.paths, self.plan["id"], ref, self.proc, out=self.devnull,
-                       execvp=lambda f, a: self.calls.append((f, a, os.getcwd())), sleep=lambda s: None)
+                       execvp=lambda f, a: self.calls.append((f, a, os.getcwd())), sleep=sleep)
 
     def test_resumes_with_flags_in_its_directory(self):
         os.environ.pop("CLAUDE_TABS_CLAUDE_BIN", None)
@@ -226,15 +251,15 @@ class RunTabTest(unittest.TestCase):
         self.assertEqual(self.calls, [("claude", ["claude", "--resume", "S1", "--model", "opus"], str(self.workdir))])
 
     def test_second_tab_refused_while_first_launcher_alive(self):
-        from claude_tabs.restore import claim_session
         self.fs.process(950, 1, ["claude"], start=77)
-        self.assertIsNone(claim_session(self.paths, "S1", self.proc, my_pid=950))  # первая вкладка
+        self.assertIsNone(mark(self.paths, "S1", self.proc, pid=950))  # первая вкладка
         self.assertEqual(self.run_tab("w0t0"), 4)                                    # вторая — отказ
         self.assertEqual(self.calls, [])
 
     def test_stale_marker_of_dead_process_does_not_block(self):
-        from claude_tabs.restore import claim_session
-        self.assertIsNone(claim_session(self.paths, "S1", self.proc, my_pid=951))  # процесса 951 нет
+        self.fs.process(951, 1, ["claude"], start=77)
+        self.assertIsNone(mark(self.paths, "S1", self.proc, pid=951))
+        self.fs.kill(951)
         self.assertEqual(self.run_tab("w0t0"), 0)
         self.assertEqual(len(self.calls), 1)
 
@@ -247,6 +272,40 @@ class RunTabTest(unittest.TestCase):
         self.fs.session(900, "S1", start=42)
         self.assertEqual(self.run_tab("w0t0"), 4)
         self.assertEqual(self.calls, [])
+
+    def delayed(self, during):
+        """Вкладка ждёт своей очереди; during — что случилось за время паузы."""
+        self.plan["windows"][0]["tabs"][0].update(delay=3, name="Почта")
+        save_plan(self.paths, self.plan)
+        return self.run_tab("w0t0", sleep=lambda s: during())
+
+    def test_copy_opened_by_hand_during_the_delay_is_not_doubled(self):
+        """Claude, ждущий ответа о доверии к папке, в реестр ещё не попал."""
+        for argv in (["claude", "--resume", "S1"], ["claude", "--resume", "Почта"]):
+            with self.subTest(argv):
+                self.assertEqual(self.delayed(lambda: self.fs.process(900, 1, argv, start=42)), 4)
+                self.assertEqual(self.calls, [])
+                self.fs.kill(900)
+        self.assertEqual(self.delayed(lambda: None), 0)                              # контроль
+
+    def test_waiting_tab_holds_its_place(self):
+        def other():
+            self.fs.process(950, 1, ["claude"], start=77)
+            self.assertEqual(mark(self.paths, "S1", self.proc, pid=950), os.getpid())
+        self.assertEqual(self.delayed(other), 0)
+
+    def test_copy_gone_during_the_delay_does_not_stop_the_start(self):
+        self.fs.process(900, 1, ["claude"], start=42)
+        self.fs.session(900, "S1", start=42)
+        self.assertEqual(self.delayed(lambda: self.fs.kill(900)), 0)
+
+    def test_verify_waits_for_the_registry_not_for_the_mark(self):
+        mark(self.paths, "S1", self.proc)
+        plan = {"windows": [{"tabs": [self.plan["windows"][0]["tabs"][0]]}]}
+        self.assertEqual(verify(self.paths, plan, self.proc, timeout=0.01), {"S1": False})
+        self.fs.process(900, 1, ["claude"], start=42)
+        self.fs.session(900, "S1", start=42)
+        self.assertEqual(verify(self.paths, plan, self.proc, timeout=0.01), {"S1": True})
 
     def test_missing_directory_not_started(self):
         self.assertEqual(self.run_tab("w0t2"), 3)

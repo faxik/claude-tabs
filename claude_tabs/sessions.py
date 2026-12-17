@@ -128,9 +128,13 @@ def _mark_holder(data: dict, proc: ProcFS) -> int | None:
         return None
     pid = int(data["pid"])
     st = proc.stat(pid)
-    if st is None and (proc.root / str(pid)).exists():
+    if st is None:
+        try:
+            os.stat(proc.root / str(pid))
+        except (FileNotFoundError, ProcessLookupError):
+            return None
         raise OSError(f"сведения о процессе {pid} не читаются")
-    return pid if st and st.start == str(data.get("start")) and st.state not in ("Z", "X") else None
+    return pid if st.start == str(data.get("start")) and st.state not in ("Z", "X") else None
 
 
 def _parse(sid: str, d: dict) -> Record:
@@ -317,6 +321,12 @@ class Sessions:
         if holder is not None:
             return SessionState("mine" if holder == me else "moving", pid=holder)
         return SessionState("closed")
+
+    def also_named_by(self, session: ClaudeSession) -> list[int]:
+        """Процессы Claude, из-за которых после закрытия этой сессии claim всё равно
+        откажет: назвали её (или тёзку) в командной строке, а сами — не её обёртки."""
+        own = self.chain(session)
+        return [pid for key in (session.session_id, session.name) if key for pid in self._hidden.get(key, []) if pid not in own]
 
     def open_ids(self) -> set[str]:
         """Что нельзя открывать второй раз: всё, чему state без названия не отвечает

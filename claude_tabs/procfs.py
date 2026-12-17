@@ -140,15 +140,23 @@ def looks_like_claude(argv: list[str]) -> bool:
     return os.path.basename(exe) == "claude" or "/claude/" in exe
 
 
+def _other_namespace(domain, proc: ProcFS) -> bool:
+    own = proc.pid_namespace()
+    return bool(own) and isinstance(domain, str) and not domain.endswith(own)
+
+
 def _may_be_live(path: Path, proc: ProcFS) -> bool:
     """Может ли неразобранная запись реестра принадлежать работающему Claude, а не
     остаться от прежнего процесса с тем же номером."""
     if not (path.stem.isascii() and path.stem.isdigit()) or not looks_like_claude(proc.cmdline(int(path.stem))):
         return False
     try:
-        start = json.loads(path.read_text()).get("procStart")
+        data = json.loads(path.read_text())
+        start, domain = data.get("procStart"), data.get("pidDomain")
     except (OSError, ValueError, AttributeError):
         return True
+    if _other_namespace(domain, proc):
+        return False
     st = proc.stat(int(path.stem))
     return start is None or st is None or str(start) == st.start
 
@@ -163,7 +171,6 @@ def live_sessions(sessions_dir: Path, proc: ProcFS, unreadable: list | None = No
     не удалось (0 — не прочитан весь реестр): какая у них сессия, неизвестно.
     """
     unreadable = [] if unreadable is None else unreadable
-    own_ns = proc.pid_namespace()
     found: list[ClaudeSession] = []
     try:
         files = sorted(sessions_dir / n for n in os.listdir(sessions_dir) if n.endswith(".json"))
@@ -184,7 +191,7 @@ def live_sessions(sessions_dir: Path, proc: ProcFS, unreadable: list | None = No
                 unreadable.append(int(path.stem))
             continue
         domain = data.get("pidDomain")
-        if own_ns and isinstance(domain, str) and not domain.endswith(own_ns):
+        if _other_namespace(domain, proc):
             LOG.debug("реестр: %s из другого пространства процессов (%s), не сужу о нём", path.name, domain)
             continue
         st = proc.stat(pid)

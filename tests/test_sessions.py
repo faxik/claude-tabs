@@ -198,6 +198,9 @@ class OpenHereTest(Base):
         (self.fs.sessions / "400.json").write_text('{"pid": 400, "procStart": "5"}')   # номер достался новому Claude
         (self.fs.sessions / "²").with_suffix(".json").write_text("{")
         self.assertEqual(claim(self.paths, self.proc, "S").kind, "mine")
+        with mock.patch.object(ProcFS, "pid_namespace", lambda self: "pid:[1]"):           # запись из контейнера
+            (self.fs.sessions / "400.json").write_text('{"pid": 400, "pidDomain": "linux:m:pid:[2]"}')
+            self.assertEqual(claim(self.paths, self.proc, "S").kind, "mine")
         (self.fs.sessions / "400.json").write_text('{"pid": 400, "procStart": "9"}')   # контроль: его собственная
         with self.assertRaises(ClaimError):
             claim(self.paths, self.proc, "T")
@@ -210,6 +213,8 @@ class OpenHereTest(Base):
         (self.fs.proc / "300" / "stat").chmod(0)
         with self.assertRaises(ClaimError):
             claim(self.paths, self.proc, "S")
+        with mock.patch.object(sessions.os, "stat", side_effect=PermissionError("нельзя")), self.assertRaises(ClaimError):
+            mark(self.paths, "S", self.proc, pid=os.getpid())
 
     def test_holder_gone_between_the_mark_and_the_reading_is_still_a_refusal(self):
         self.launching()

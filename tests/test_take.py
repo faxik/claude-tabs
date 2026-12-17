@@ -313,6 +313,55 @@ class TransferTest(TakeBase):
         self.assertEqual(read_records(self.paths)["S"].title, "photoalbum")
         self.assertEqual(self.move(row), 0)                      # контроль
 
+    def test_records_unreadable_for_a_moment_do_not_cost_the_place(self):
+        self.record(sid="S")
+        self.claude(301, "S", parent=1)
+        row, kind = self.row(), type(self.paths.taken_file)
+        real, failures = kind.read_text, [OSError("сбой чтения")]
+
+        def flaky(path, *a, **kw):
+            if path == self.paths.taken_file and failures:
+                raise failures.pop()
+            return real(path, *a, **kw)
+        with mock.patch.object(kind, "read_text", flaky), self.assertRaises(take.Refused):
+            self.move(row)
+        self.assertEqual((self.log, failures), ([], []))
+        self.assertEqual(read_records(self.paths)["S"].place, Place("boot-now", 100, "11"))
+
+    def test_renamed_at_the_last_moment_is_a_refusal(self):
+        self.claude(201, "S")
+        row, real = self.row(), mark
+
+        def late(*a, **kw):
+            self.fs.session(201, "S", start=201, cwd=str(self.work), status="idle", name="Новое имя")
+            return real(*a, **kw)
+        with mock.patch.object(take, "mark", late), self.assertRaises(take.Refused):
+            self.move(row)
+        self.assertEqual(self.log, [])
+
+    def test_what_would_block_the_start_here_is_found_before_the_stop(self):
+        """Тёзка работает под обёрткой, открывшей её по названию: после закрытия S открыть её было бы нельзя."""
+        self.claude(201, "S")
+        self.fs.process(500, 1, ["claude", "--resume", "Почта"], start=500)
+        self.claude(501, "T", parent=500, argv=("/x/claude/versions/2",))
+        with self.assertRaises(take.Refused) as e:
+            self.move(self.row())
+        self.assertIn("500", str(e.exception))
+        self.assertEqual(self.log, [])
+        self.fs.kill(501)
+        self.fs.kill(500)
+        self.assertEqual(self.move(self.row()), 0)               # контроль
+        self.assertEqual([e[0] for e in self.log], ["term", "tmux", "exec"])
+
+    def test_own_wrapper_does_not_stand_in_the_way(self):
+        self.fs.process(200, 100, ["claude", "--resume", "S", "--model", "sonnet"], start=200)
+        self.claude(201, "S", parent=200, argv=("/x/claude/versions/2",))
+
+        def both(pid, start, proc):
+            self.fs.kill(200)
+            return self.terminate(pid, start, proc)
+        self.assertEqual(self.move(self.row(), terminate=both), 0)
+
     def test_last_check_knows_the_name_even_without_the_records(self):
         self.claude(201, "S", name="Проект  Альфа")
 

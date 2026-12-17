@@ -264,7 +264,8 @@ def ask_with_buttons(summary: str, body: str, buttons: list[tuple[str, str]], *,
         # Дальше — только с тем соединением, которое ответило: имя NAME могло перейти к другому серверу.
         server = caps.sender
         for rule in (f"type='signal',sender='{server}',path='{PATH}',interface='{NAME}'",
-                     f"type='signal',sender='{DBUS}',member='NameOwnerChanged',arg0='{server}'"):
+                     f"type='signal',sender='{DBUS}',member='NameOwnerChanged',arg0='{server}'",
+                     f"type='signal',sender='{DBUS}',member='NameOwnerChanged',arg0='{NAME}'"):
             bus.call(DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch", "s", Writer().string(rule))
         w = Writer().string("claude-tabs").u32(0).string("utilities-terminal").string(summary).string(body)
         with w.array(4):

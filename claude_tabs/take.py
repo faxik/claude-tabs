@@ -308,7 +308,14 @@ def _stop(row: Row, paths: Paths, proc: ProcFS, look: Sessions, session: ClaudeS
         raise Refused(f"её держит другой процесс ({holder})")
     terminal = open_terminal(proc, session.pid)
     try:
-        _recheck(row, Sessions(paths, proc))
+        last = Sessions(paths, proc)
+        now = _recheck(row, last)
+        if now and now.name != session.name:      # по названию узнаётся копия, открытая вручную
+            raise Refused("пока вы выбирали, её переименовали. Запустите claude-tabs take ещё раз.")
+        others = last.also_named_by(session)
+        if others:
+            raise Refused(f"её или сессию с тем же названием держит ещё один процесс ({others[0]}); сессия не тронута. "
+                          "Закройте его сами.")
         if not terminate(session.pid, starts[session.pid], proc):
             raise Refused("не удалось послать ей сигнал: возможно, она только что закрылась. Запустите claude-tabs take ещё раз.")
         LOG.info("перенос: сессии %s (процесс %s) послан SIGTERM", row.session_id, session.pid)

@@ -146,6 +146,10 @@ class NotifierTest(unittest.TestCase):
             self.assertEqual(self.ask(server), "restore")
             others[0].close()
 
+    def test_server_that_gave_its_name_away_will_not_answer(self):
+        with FakeNotifications(lambda s: s.release()) as server:
+            self.assertIsNone(self.ask(server))
+
     def test_restart_of_the_server_before_the_show_is_not_its_end(self):
         def restart(s):
             s.release()

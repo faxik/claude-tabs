@@ -15,6 +15,7 @@ from .sessions import Guest
 
 SNAPSHOT_VERSION = 2  # 2: деление экрана (поле layout окна), панели в наглядном порядке
 
+# SPLIT:EXTRACT:claude_tabs/claude_args.py
 # Флаги запуска, которые переносятся при возобновлении. Всё остальное
 # отбрасывается: позиционные аргументы (стартовый запрос — его нельзя
 # отправить повторно), выбор сессии (--resume, --continue, --session-id,
@@ -106,6 +107,7 @@ def split_flags(argv: list[str], cwd: str) -> tuple[list[str], list[str]]:
             continue
         i += 1  # позиционный аргумент, выбор сессии или незнакомый флаг — не переносим
     return out, lost
+# SPLIT:ENDBLOCK
 
 
 @dataclass

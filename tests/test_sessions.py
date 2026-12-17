@@ -213,8 +213,14 @@ class OpenHereTest(Base):
         (self.fs.proc / "300" / "stat").chmod(0)
         with self.assertRaises(ClaimError):
             claim(self.paths, self.proc, "S")
-        with mock.patch.object(sessions.os, "stat", side_effect=PermissionError("нельзя")), self.assertRaises(ClaimError):
-            mark(self.paths, "S", self.proc, pid=os.getpid())
+        real = os.stat
+
+        def blind(path, *a, **kw):
+            if str(path) == str(self.fs.proc / "300"):
+                raise PermissionError("нельзя")
+            return real(path, *a, **kw)
+        with mock.patch.object(sessions.os, "stat", blind), self.assertRaises(ClaimError):
+            mark(self.paths, "S", self.proc)
 
     def test_holder_gone_between_the_mark_and_the_reading_is_still_a_refusal(self):
         self.launching()

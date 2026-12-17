@@ -72,7 +72,7 @@ def build_plan(entry, live_ids: set[str], delay: float = 0.8, all_windows: bool 
         nonlocal k
         sid = t["session_id"]
         if sid in live_ids:
-            skipped.append({**t, "reason": "уже открыта"})
+            skipped.append({**t, "reason": "уже открыта или занята другим процессом"})
             return None
         if sid in seen:
             skipped.append({**t, "reason": "повтор в снимке"})
@@ -614,9 +614,10 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
         return 4
     if state.kind != "mine":
         LOG.warning("вкладка %s/%s: сессия %s занята (%s, процесс %s), не запускаю", plan_id, ref, sid, state.kind, state.pid)
-        where = "открывается или закрывается" if state.kind == "moving" else "уже открыта"
-        print(f"claude-tabs: сессия «{label}» {where} в другом месте (процесс {state.pid}),\n"
-              f"второй экземпляр испортил бы её журнал. Здесь — обычная оболочка.", file=out)
+        where = (f"занята другим процессом ({state.pid}): он её открывает или закрывает\nлибо начал другой разговор"
+                 if state.kind == "moving" else f"уже открыта в другом месте (процесс {state.pid})")
+        print(f"claude-tabs: сессия «{label}» {where}.\n"
+              f"Второй экземпляр испортил бы её журнал, поэтому здесь — обычная оболочка.", file=out)
         return 4
     LOG.info("вкладка %s/%s: сессия %s", plan_id, ref, sid)
     return start_claude(sid, tab.get("flags", []), cwd, label, out=out, execvp=execvp)

@@ -47,8 +47,9 @@ STATES = {
                                                   "прервётся."),
     "suspended": State("приостановлена (Ctrl+Z)", refusal="она приостановлена и сигнала не услышит. Продолжите её "
                                                           "командой fg в её терминале."),
-    "moving": State("закрывается или запускается", refusal="она как раз закрывается или запускается в другом терминале. "
-                                                            "Подождите немного; если запуск там завис, закройте его там."),
+    "moving": State("закрывается или запускается", refusal="её держит процесс в другом терминале: он закрывается, запускается "
+                                                            "или начал там другой разговор. Подождите немного; если не "
+                                                            "помогает, закройте его там."),
     "double": State("открыта дважды", refusal="она открыта дважды, и две копии портят общий журнал. Закройте одну из них сами."),
     "closed": State("закрыта, открыть здесь"),
 }
@@ -123,7 +124,8 @@ def _row(session_id: str, look: Sessions, tab: str, name: str | None, cwd: str, 
     row = Row(session_id, tab, name, state, cwd, session=session, away=away, window_name=tab if custom else name,
               title=plain(title))
     if session:
-        row.flags, row.lost = look.flags(session) or ([], [])
+        known = look.records.get(session_id)
+        row.flags, row.lost = look.flags(session) or (list(known.flags) if known else [], [])
         st = look.proc.stat(session.pid)
         row.start = st.start if st else None
     elif session_id in look.records:
@@ -295,6 +297,8 @@ def _stop(row: Row, paths: Paths, proc: ProcFS, look: Sessions, session: ClaudeS
         st = proc.stat(pid)
         if st:
             starts[pid] = st.start
+    if session.pid not in starts:
+        raise Refused("она только что закрылась сама. Запустите claude-tabs take ещё раз.")
     # Отметка — на сам процесс сессии: это он пишет журнал, и пока он жив,
     # сессия «в пути», даже если обёртка над ним уже завершилась.
     holder = mark(paths, row.session_id, proc, pid=session.pid, replace=set(chain))
@@ -303,7 +307,7 @@ def _stop(row: Row, paths: Paths, proc: ProcFS, look: Sessions, session: ClaudeS
     terminal = open_terminal(proc, session.pid)
     try:
         _recheck(row, Sessions(paths, proc))
-        if session.pid not in starts or not terminate(session.pid, starts[session.pid], proc):
+        if not terminate(session.pid, starts[session.pid], proc):
             raise Refused("не удалось послать ей сигнал: возможно, она только что закрылась. Запустите claude-tabs take ещё раз.")
         LOG.info("перенос: сессии %s (процесс %s) послан SIGTERM", row.session_id, session.pid)
         print("Закрываю её в прежнем терминале…", file=out, flush=True)
@@ -362,8 +366,11 @@ def transfer(paths: Paths, row: Row, proc: ProcFS, *, out=sys.stdout, execvp=os.
         session = _recheck(row, look)
         rec = look.record_of(session) if session else look.records.get(row.session_id)
         now = time.time()
+        # Название — как есть, а не как показано в списке: по нему узнаётся копия,
+        # которую открывают командой claude --resume "название".
+        name = (session.name if session else rec.name if rec else "") or row.name
         try:
-            save_record(paths, Record(session_id=row.session_id, cwd=row.cwd, flags=row.flags, name=row.name,
+            save_record(paths, Record(session_id=row.session_id, cwd=row.cwd, flags=row.flags, name=name,
                                       title=row.title,
                                       seen=now if session or not rec else rec.seen, taken_at=now,
                                       place=look.place_of(session) if session else rec.place if rec else None),

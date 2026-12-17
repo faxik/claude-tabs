@@ -111,7 +111,7 @@ class DoRestoreResolutionTest(unittest.TestCase):
         self.assertEqual([t["session_id"] for t in self.plans[0]["windows"][0]["tabs"]], ["y"])
         self.assertIsNotNone(self.store.pinned())
         self.assertNotIn(self.entry.id, self.store.resolved())
-        self.assertIn("занята другим процессом, а сейчас не работает", self.out)
+        self.assertIn("среди работающих её пока нет", self.out)
         with mock.patch.object(cli, "running_ids", lambda *a: {"x", "y"}):
             self.assertEqual(self.run_restore({"y": True}, []), 0)
         self.assertIsNone(self.store.pinned())                   # контроль: x работает — снимок восстановлен
@@ -121,7 +121,7 @@ class DoRestoreResolutionTest(unittest.TestCase):
             mark(self.paths, sid, ProcFS())
         self.assertEqual(self.run_restore({}, []), 0)
         self.assertEqual(self.plans, [])
-        self.assertIn("заняты другим процессом", self.out)
+        self.assertIn("заняты другими процессами", self.out)
         with mock.patch.object(cli, "running_ids", lambda *a: {"x", "y"}):
             self.run_restore({}, [])
         self.assertIn("все сессии из снимка уже работают", self.out)
@@ -133,7 +133,20 @@ class DoRestoreResolutionTest(unittest.TestCase):
             {"window": 0, "service": "new", "problems": []}]
         self.assertEqual(self.run_restore({"x": False, "y": True}, []), 3)
         self.assertNotIn("claude --resume x", self.out)
-        self.assertIn("claude-tabs take", self.out)
+        self.assertIn("ещё запускается", self.out)
+
+    def test_snapshot_under_the_pin_waits_for_its_own_sessions_too(self):
+        """Закреплён снимок с x; под ним — снимок с x и w. w занята, поэтому в план не попала вовсе."""
+        from claude_tabs.store import choose
+        pinned, _ = self.store.record(snap([["x"]], "A", 20))
+        base, _ = self.store.record(snap([["x", "w"]], "A", 30))
+        self.store.pin(pinned, "A")
+        mark(self.paths, "w", ProcFS())
+        c = choose(self.store.entries(), {"w"}, "B", self.store.resolved(), pin=self.store.pinned())
+        self.assertEqual((c.base.id, c.extra), (base.id, []))
+        self.run_restore({"x": True}, [], entry=c.entry, choice=c)
+        self.assertEqual(self.store.resolved(), {})
+        self.assertIsNotNone(self.store.pinned())
 
     def test_unknown_attachment_keeps_snapshot_offered(self):
         self.run_restore({"x": True, "y": True}, None)

@@ -1,10 +1,12 @@
 """Связь take с остальной программой: снимок, восстановление, закрепление."""
+import contextlib
+import io
 import types
 from unittest import mock
 
 from claude_tabs import cli
 from claude_tabs.procfs import ProcFS
-from claude_tabs.sessions import read_records
+from claude_tabs.sessions import mark, read_records
 from claude_tabs.store import Store
 from tests.test_mapping import tab
 from tests.test_sessions import Base
@@ -43,6 +45,40 @@ class CliTakeTest(Base):
     def test_moving_session_counts_as_open_for_restore(self):
         self.fs.process(300, 1, ["claude", "--resume", "S"], start=5)
         self.assertIn("S", cli._live_ids(self.paths, self.proc))
+
+    def show(self):
+        store = Store(self.paths)
+        s = snap([["x"]], "boot-now", 10)
+        s["windows"][0]["tabs"][0]["name"] = "Почта"
+        s["outside"] = [{"session_id": "o", "cwd": "/w", "name": "Вне", "kind": "interactive"}]
+        entry, _ = store.record(s)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.cmd_show(types.SimpleNamespace(id=entry.id), self.paths), 0)
+        return out.getvalue()
+
+    def test_show_gives_the_resume_command_only_when_it_cannot_open_a_second_copy(self):
+        text = self.show()                                                        # обе закрыты
+        self.assertIn("claude --resume x", text)
+        self.assertIn("claude --resume o", text)
+        self.fs.process(300, 100, ["claude", "--resume", "Почта"], start=5)      # запускается по названию
+        self.fs.process(301, 1, ["claude", "--resume", "o"], start=5)
+        text = self.show()
+        self.assertEqual(text.count("открывается или закрывается"), 2)
+        self.assertNotIn("claude --resume", text)
+        self.fs.session(300, "x", start=5)
+        self.fs.session(301, "o", start=5)
+        text = self.show()
+        self.assertEqual((text.count("сейчас открыта"), text.count("claude-tabs take")), (2, 2))
+        self.assertNotIn("claude --resume", text)
+
+    def test_show_after_clear_does_not_call_the_old_conversation_open(self):
+        self.fs.process(300, 100, ["claude"], start=5)
+        mark(self.paths, "x", self.proc, pid=300)
+        self.fs.session(300, "NEW", start=5)
+        text = self.show()
+        self.assertIn("теперь другой разговор", text)
+        self.assertNotIn("сейчас открыта", text)
+        self.assertIn("claude --resume x", text)
 
     def test_pin_is_kept_while_its_session_is_only_starting(self):
         store = Store(self.paths)

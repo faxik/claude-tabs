@@ -18,7 +18,7 @@ class PlanTest(unittest.TestCase):
         plan = build_plan(e, {"y"}, delay=0.5)
         tabs = plan["windows"][0]["tabs"]
         self.assertEqual([t["kind"] for t in tabs], ["claude", "shell"])
-        self.assertEqual({t["reason"] for t in plan["skipped"]}, {"уже открыта", "повтор в снимке"})
+        self.assertEqual({t["reason"] for t in plan["skipped"]}, {"уже открыта или занята другим процессом", "повтор в снимке"})
         e2 = entry([["a", "b", "c"]], "A", 10)
         self.assertEqual([t["delay"] for t in build_plan(e2, set(), delay=0.5)["windows"][0]["tabs"]], [0, 0.5, 1.0])
 
@@ -287,6 +287,11 @@ class RunTabTest(unittest.TestCase):
                 self.assertEqual(self.calls, [])
                 self.fs.kill(900)
         self.assertEqual(self.delayed(lambda: None), 0)                              # контроль
+
+    def test_unknown_holder_is_a_refusal(self):
+        self.fs.kill(os.getpid())                                # себя в /proc не видно: держать сессию некому
+        self.assertEqual(self.run_tab("w0t0"), 4)
+        self.assertEqual(self.calls, [])
 
     def test_waiting_tab_holds_its_place(self):
         def other():

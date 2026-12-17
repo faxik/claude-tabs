@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest import mock
 
-from claude_tabs import sessions
+from claude_tabs import sessions, take
 from claude_tabs.common import FileLock, Paths
 from claude_tabs.procfs import ProcFS
 from claude_tabs.sessions import (KEEP_CLOSED, ClaimError, Place, Record, Sessions, SessionState, claim, mark,
@@ -94,6 +94,22 @@ class OpenHereTest(Base):
         self.fs.process(201, 200, ["claude", "-p", "x"], start=6)
         self.fs.session(201, "child", start=6)
 
+    def by_hand_closing_over_its_child(self):
+        """То же без отметки: сессию открыли командой, а не этой программой."""
+        self.fs.process(300, 1, ["claude", "--resume", "S"], start=5)
+        self.fs.process(301, 300, ["claude", "-p", "x"], start=6)
+        self.fs.session(301, "child", start=6)
+
+    def wrapper_over_itself(self):
+        self.fs.process(300, 1, ["claude", "--resume", "S"], start=5)
+        self.fs.process(301, 300, ["/x/claude/versions/2"], start=6)
+        self.fs.session(301, "S", start=6)
+
+    def registered_twice(self):
+        self.registered()
+        self.fs.process(301, 1, ["claude"], start=6)
+        self.fs.session(301, "S", start=6)
+
     def script_with_another_claude(self):
         """Скрипт держит S и ещё не дошёл до её запуска, а пока запустил другой Claude."""
         self.fs.process(200, 1, ["/bin/bash", "/home/u/bin/my-claude"], start=5)
@@ -117,7 +133,9 @@ class OpenHereTest(Base):
 
     def test_plan_and_gate_give_the_same_right_answer(self):
         busy = {self.registered: ("running", 200), self.registered_with_its_own_mark: ("running", 200),
-                self.twice: ("double", 200), self.launching: ("moving", 200), self.by_hand: ("moving", 300),
+                self.twice: ("double", 200), self.registered_twice: ("double", 200),
+                self.wrapper_over_itself: ("running", 301), self.by_hand_closing_over_its_child: ("moving", 300),
+                self.launching: ("moving", 200), self.by_hand: ("moving", 300),
                 self.closing_over_its_child: ("moving", 200), self.script_with_another_claude: ("moving", 200),
                 self.cleared: ("moving", 200)}
         free = (self.nobody, self.dead_mark, self.closed_with_a_record)
@@ -152,6 +170,15 @@ class OpenHereTest(Base):
         self.assertEqual(claim(self.paths, self.proc, "S", name="Почта"), SessionState("moving", pid=300))
         self.assertEqual(claim(self.paths, self.proc, "S", name="Другая").kind, "mine")
 
+    def test_namesake_of_a_running_session_is_not_blocked_by_its_wrapper(self):
+        """Обёртка открыла по названию S, и она работает: закрытая сессия с тем же названием свободна."""
+        self.record(sid="T")                                                     # тоже «Почта»
+        self.fs.process(300, 1, ["claude", "--resume", "Почта"], start=5)
+        self.fs.process(301, 300, ["/x/claude/versions/2"], start=6)
+        self.assertEqual(claim(self.paths, self.proc, "T", name="Почта").kind, "moving")   # ещё неизвестно, какая из двух
+        self.fs.session(301, "S", start=6, name="Почта")
+        self.assertEqual(claim(self.paths, self.proc, "T", name="Почта").kind, "mine")
+
     def test_holder_gone_between_the_mark_and_the_reading_is_still_a_refusal(self):
         self.launching()
         real = Sessions
@@ -161,6 +188,54 @@ class OpenHereTest(Base):
             return real(*a)
         with mock.patch.object(sessions, "Sessions", late):
             self.assertEqual(claim(self.paths, self.proc, "S"), SessionState("moving", pid=200))
+
+    def test_copy_registered_while_we_were_reading_is_seen(self):
+        """claude -c не называет сессию в командной строке: её видно только в реестре."""
+        fs = self.fs
+        fs.process(300, 1, ["claude", "-c"], start=5)
+
+        class Slow(ProcFS):
+            def cmdline(self, pid):
+                if pid == 300 and not (fs.sessions / "300.json").exists():
+                    fs.session(300, "S", start=5)
+                return super().cmdline(pid)
+        self.assertEqual(claim(self.paths, Slow(fs.proc), "S").kind, "running")
+
+    def test_unreadable_registry_is_an_error_not_a_permission(self):
+        entry = self.fs.sessions / "200.json"
+        self.registered()
+        good = entry.read_text()
+        for broken in ("", good[:20], "{}"):
+            with self.subTest(broken):
+                entry.write_text(broken)
+                with self.assertRaises(ClaimError):
+                    claim(self.paths, self.proc, "S")
+        with mock.patch.object(sessions.time, "sleep", lambda s: entry.write_text(good)):    # дописали
+            self.assertEqual(claim(self.paths, self.proc, "S").kind, "running")
+        self.fs.kill(200)
+        entry.write_text(good[:20])
+        self.fs.process(200, 1, ["/usr/bin/vim"], start=9)          # номер уже не у Claude: остаток аварии
+        self.assertEqual(claim(self.paths, self.proc, "S").kind, "mine")
+        self.fs.sessions.chmod(0)
+        try:
+            with self.assertRaises(ClaimError):
+                claim(self.paths, self.proc, "S")
+        finally:
+            self.fs.sessions.chmod(0o700)
+
+    def test_unreadable_or_unwritable_mark_is_an_error(self):
+        self.fs.process(300, 1, ["python3", "claude-tabs", "take"], start=5)
+        mark(self.paths, "S", self.proc, pid=300)                   # держит живой
+        folder = self.paths.state_dir / "session-locks"
+        (folder / "S.json").chmod(0)
+        with self.assertRaises(ClaimError):
+            claim(self.paths, self.proc, "S")
+        (folder / "S.json").chmod(0o600)
+        with mock.patch.object(sessions, "atomic_write_json", side_effect=OSError("диск полон")), \
+                self.assertRaises(ClaimError):
+            claim(self.paths, self.proc, "T")
+        (folder / "S.json").write_text("{")                         # остался от сбоя питания
+        self.assertEqual(claim(self.paths, self.proc, "S").kind, "mine")
 
     def test_unknown_caller_is_an_error(self):
         self.fs.kill(self.me)
@@ -174,7 +249,7 @@ class OpenHereTest(Base):
         self.assertEqual(self.look().open_ids(), {"S", "T"})
         self.fs.session(200, "S", start=5)
         self.assertEqual(running_ids(self.paths, self.proc), {"S"})
-        self.fs.process(301, 1, ["claude", "--resume", "S"], start=5)     # открыта дважды — всё равно в реестре
+        self.fs.process(301, 1, ["claude", "--resume", "S"], start=5)     # запускают вторую — первая всё равно работает
         self.assertEqual(running_ids(self.paths, self.proc), {"S"})
 
 
@@ -182,12 +257,13 @@ class FlagsTest(Base):
     """Ключи запуска — из верхнего процесса непрерывной цепочки Claude, для всех одинаково."""
 
     def everywhere(self, sid="S"):
-        """Ключи одной сессии: в снимке и в записи переноса."""
+        """Ключи одной сессии: в списке take, в снимке и в записи переноса."""
         s = self.look()
         session = next(x for x in s.live if x.session_id == sid)
         shown = [t["flags"] for t in self.snap()["windows"][0]["tabs"] if t.get("session_id") == sid]
         refresh_records(self.paths, self.proc, set(), now=2000.0)
-        return [s.flags(session)[0], *shown, read_records(self.paths)[sid].flags]
+        row = next(r for r in take.survey(self.paths, self.proc, None, my_pid=1).rows if r.session_id == sid)
+        return [row.flags, *shown, read_records(self.paths)[sid].flags]
 
     def test_wrapper_of_the_same_copy(self):
         self.record()
@@ -314,6 +390,12 @@ class StateTest(Base):
         self.fs.process(302, 1, ["claude", "--resume", "V", "--fork-session"], start=5)   # новая сессия, не V
         self.fs.process(303, 1, ["claude", "--resume", "W", "--append-system-prompt", "--resume=Z"], start=5)
         self.assertEqual(self.look().moving(), {"S": 300, "W": 303})
+
+    def test_short_option_names_a_session_too(self):
+        self.fs.process(300, 1, ["claude", "-rS"], start=5)
+        self.fs.process(301, 1, ["claude", "-pr", "T", "привет"], start=5)
+        self.fs.process(302, 1, ["claude", "-p", "-rU"], start=5)
+        self.assertEqual(self.look().moving(), {"S": 300, "T": 301, "U": 302})
 
     def test_copy_opened_by_name_is_moving(self):
         self.record(sid="S")                                                       # название «Почта»
@@ -547,6 +629,26 @@ class RefreshTest(Base):
         finally:
             self.paths.taken_file.chmod(0o600)
         self.assertEqual(list(read_records(self.paths)), ["S"])
+
+    def test_file_unreadable_only_for_a_moment_is_not_overwritten(self):
+        self.record()
+        real, failures = type(self.paths.taken_file).read_text, [OSError("сбой чтения")]
+
+        def flaky(path, *a, **kw):
+            if path == self.paths.taken_file and failures:
+                raise failures.pop()
+            return real(path, *a, **kw)
+        with mock.patch.object(type(self.paths.taken_file), "read_text", flaky), self.assertRaises(OSError):
+            save_record(self.paths, Record(session_id="N", cwd="/n"))
+        self.assertEqual(list(read_records(self.paths)), ["S"])
+
+    def test_failed_mark_does_not_lose_the_record(self):
+        self.record()
+        self.fs.process(301, 1, ["claude"], start=5)
+        mark(self.paths, "S", self.proc, pid=301)
+        self.fs.session(301, "NEW", start=5)
+        with mock.patch.object(sessions, "mark", side_effect=ClaimError("занято")):
+            self.assertEqual(list(self.refresh()), ["NEW"])
 
     def test_closed_record_is_kept_for_a_week(self):
         self.record(seen=1000.0, boot="boot-old")

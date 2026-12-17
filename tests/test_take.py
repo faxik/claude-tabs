@@ -132,6 +132,12 @@ class StateTest(TakeBase):
             snap = observe(bus([tab("1", 100)]), Sessions(self.paths, self.proc))
             self.assertEqual([t["kind"] for t in snap["windows"][0]["tabs"]], [kind])
 
+    def test_unread_command_line_shows_the_recorded_flags(self):
+        self.record(sid="S")
+        self.claude(301, "S", parent=1)
+        with mock.patch.object(Sessions, "flags", lambda self, s: None):
+            self.assertEqual(self.row().flags, ["--model", "opus"])
+
     def test_double_has_no_number(self):
         self.claude(201, "S")
         self.claude(202, "S", parent=1)
@@ -269,6 +275,48 @@ class TransferTest(TakeBase):
         with mock.patch.object(take, "mark", late), self.assertRaises(take.Refused):
             self.move(row)
         self.assertEqual(self.log, [])
+
+    def test_closed_by_itself_just_before_the_signal_says_so(self):
+        self.claude(201, "S")
+        row = self.row()
+
+        def closes(*a):
+            self.fs.kill(201)
+            return [201]
+        with mock.patch.object(Sessions, "chain", closes), self.assertRaises(take.Refused) as e:
+            self.move(row)
+        self.assertIn("закрылась сама", str(e.exception))
+        self.assertEqual(self.log, [])
+
+    def test_unknown_holder_at_the_last_check_is_a_refusal(self):
+        self.claude(201, "S")
+
+        def broken(name):
+            (self.paths.state_dir / "session-locks" / "S.json").chmod(0)
+        with self.assertRaises(take.Refused):
+            self.move(self.row(), rename=broken)
+        self.assertNotIn("exec", [e[0] for e in self.log])
+
+    def test_two_copies_at_the_last_check_are_a_refusal(self):
+        self.claude(201, "S")
+
+        def two(name):
+            self.claude(208, "S", parent=1)
+            self.claude(209, "S", parent=1)
+        with self.assertRaises(take.Refused):
+            self.move(self.row(), rename=two)
+        self.assertNotIn("exec", [e[0] for e in self.log])
+
+    def test_copy_started_by_the_exact_name_is_a_refusal(self):
+        """В списке название показано приведённым (один пробел), а команду набирают с настоящим."""
+        self.claude(201, "S", name="Проект  Альфа")
+
+        def by_name(name):
+            self.fs.process(500, 1, ["claude", "--resume", "Проект  Альфа"], start=500)
+        with self.assertRaises(take.Refused):
+            self.move(self.row(), rename=by_name)
+        self.assertNotIn("exec", [e[0] for e in self.log])
+        self.assertEqual(read_records(self.paths)["S"].name, "Проект  Альфа")
 
     def test_restarted_under_another_process_is_a_refusal(self):
         self.claude(201, "S")

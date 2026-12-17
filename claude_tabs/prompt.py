@@ -63,5 +63,8 @@ def notify_result(text: str, urgent: bool = False, runner=subprocess.run) -> Non
     if not exe:
         LOG.error("нет программы notify-send (пакет libnotify-bin): %s", text)
         return
-    runner([exe, "--app-name=claude-tabs", "--icon=utilities-terminal", *(["--urgency=critical"] if urgent else []),
-            "Вкладки Claude Code", text], capture_output=True, text=True)
+    try:
+        runner([exe, "--app-name=claude-tabs", "--icon=utilities-terminal", *(["--urgency=critical"] if urgent else []),
+                "Вкладки Claude Code", text], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:      # зависший показ не должен держать prompt.lock
+        LOG.error("notify-send не ответил: %s", text)

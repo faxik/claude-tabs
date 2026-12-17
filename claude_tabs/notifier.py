@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import socket
 import struct
+import time
 from contextlib import contextmanager
 from urllib.parse import unquote
 
@@ -23,8 +24,11 @@ NAME = "org.freedesktop.Notifications"
 PATH = "/org/freedesktop/Notifications"
 DBUS = "org.freedesktop.DBus"
 CALL, REPLY, ERROR, SIGNAL = 1, 2, 3, 4
-# При входе в систему сервер уведомлений может ещё запускаться: шина ждёт его сама.
+# Срок на показ, целиком. При входе в систему сервер уведомлений может ещё
+# запускаться: шина ждёт его сама.
 REPLY_WAIT = 60.0
+# Ответ не того вида, что обещан протоколом, разобрать нельзя.
+_MALFORMED = (struct.error, IndexError, ValueError)
 
 
 class NotifyError(RuntimeError):
@@ -82,6 +86,13 @@ class Reader:
         self.pos += n + 1
         return self.data[self.pos - n - 1:self.pos - 1].decode("utf-8", "replace")
 
+    def strings(self) -> list[str]:
+        end = self.u32() + self.pos
+        out = []
+        while self.pos < end:
+            out.append(self.string())
+        return out
+
     def signature(self) -> str:
         n = self.data[self.pos]
         self.pos += n + 2
@@ -98,20 +109,22 @@ class Message:
             code = data[r.pos]
             r.pos += 1
             kind = r.signature()
+            if kind not in ("s", "o", "g", "u"):
+                break                       # поле, которого мы не знаем; нужные нам идут раньше
             fields[code] = r.u32() if kind == "u" else r.signature() if kind == "g" else r.string()
-        self.member, self.error, self.reply_to = fields.get(3), fields.get(4), fields.get(5)
-        self.sender = fields.get(7)
+        self.interface, self.member = fields.get(2), fields.get(3)
+        self.error, self.reply_to, self.sender = fields.get(4), fields.get(5), fields.get(7)
         self.body = Reader(data[body_at:], order)
 
 
 class Bus:
-    """Соединение с шиной D-Bus."""
+    """Соединение с шиной D-Bus. timeout — срок на всё, пока его не снимет wait_forever."""
 
     def __init__(self, address: str, timeout: float | None = None):
-        self.sock = socket.socket(socket.AF_UNIX)
+        self.deadline = None if timeout is None else time.monotonic() + timeout
+        self.signals: list[Message] = []    # пришли, пока ждали ответа на вызов
+        self.sock = _connect(address, timeout)
         try:
-            self.sock.settimeout(timeout)
-            self.sock.connect(_socket_path(address))
             self.buf, self.serial = b"", 0
             self.sock.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
             while b"\r\n" not in self.buf:
@@ -125,6 +138,10 @@ class Bus:
             self.close()
             raise
 
+    def wait_forever(self) -> None:
+        self.deadline = None
+        self.sock.settimeout(None)
+
     def close(self) -> None:
         try:
             self.sock.shutdown(socket.SHUT_RDWR)   # иначе поток, ждущий чтения, держал бы соединение
@@ -133,6 +150,11 @@ class Bus:
         self.sock.close()
 
     def _fill(self) -> None:
+        if self.deadline is not None:       # срок общий: поток чужих сообщений его не продлевает
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("шина D-Bus не ответила вовремя")
+            self.sock.settimeout(left)
         data = self.sock.recv(65536)
         if not data:
             raise EOFError("шина D-Bus закрыла соединение")
@@ -166,8 +188,15 @@ class Bus:
         data, self.buf = self.buf[:body_at + body_len], self.buf[body_at + body_len:]
         return Message(data, order, body_at, fields_end)
 
+    def next_signal(self) -> Message:
+        while not self.signals:
+            m = self.read()
+            if m.kind == SIGNAL:
+                self.signals.append(m)
+        return self.signals.pop(0)
+
     def call(self, destination: str, path: str, interface: str, member: str, signature: str | None = None,
-             body: Writer | None = None) -> Reader:
+             body: Writer | None = None) -> Message:
         serial = self.send(CALL, destination=destination, path=path, interface=interface, member=member,
                            signature=signature, body=body)
         while True:
@@ -175,18 +204,36 @@ class Bus:
             if m.reply_to == serial and m.kind == ERROR:
                 raise NotifyError(f"{member}: {m.error}")
             if m.reply_to == serial and m.kind == REPLY:
-                return m.body
+                return m
+            if m.kind == SIGNAL:
+                self.signals.append(m)
 
 
-def _socket_path(address: str) -> str:
+def _connect(address: str, timeout: float | None) -> socket.socket:
+    """В адресе шины бывает несколько мест через «;»: подходит первое, где отвечают."""
+    failure: Exception = NotifyError(f"непонятный адрес шины D-Bus: {address}")
+    for path in _socket_paths(address):
+        sock = socket.socket(socket.AF_UNIX)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(path)
+            return sock
+        except OSError as exc:
+            sock.close()
+            failure = exc
+    raise failure
+
+
+def _socket_paths(address: str) -> list[str]:
+    paths = []
     for one in address.split(";"):
         kind, _, rest = one.partition(":")
         params = dict(p.partition("=")[::2] for p in rest.split(","))
         if kind == "unix" and "path" in params:
-            return unquote(params["path"])
-        if kind == "unix" and "abstract" in params:
-            return "\0" + unquote(params["abstract"])
-    raise NotifyError(f"непонятный адрес шины D-Bus: {address}")
+            paths.append(unquote(params["path"]))
+        elif kind == "unix" and "abstract" in params:
+            paths.append("\0" + unquote(params["abstract"]))
+    return paths
 
 
 def _session_bus() -> str:
@@ -205,34 +252,36 @@ def ask_with_buttons(summary: str, body: str, buttons: list[tuple[str, str]], *,
         for rule in (f"type='signal',sender='{NAME}',path='{PATH}',interface='{NAME}'",
                      f"type='signal',sender='{DBUS}',member='NameOwnerChanged',arg0='{NAME}'"):
             bus.call(DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch", "s", Writer().string(rule))
+        # Без кнопок такое уведомление висело бы, не давая ни ответить, ни узнать команду.
+        if "actions" not in bus.call(NAME, PATH, NAME, "GetCapabilities").body.strings():
+            raise NotifyError("сервер уведомлений не умеет показывать кнопки")
         w = Writer().string("claude-tabs").u32(0).string("utilities-terminal").string(summary).string(body)
         with w.array(4):
             for key, label in buttons:
                 w.string(key).string(label)
         with w.array(8):                                   # подсказки: {"urgency": критическая}
             w.align(8).string("urgency").signature("y").data.append(2)
-        nid = bus.call(NAME, PATH, NAME, "Notify", "susssasa{sv}i", w.u32(0)).u32()   # 0 — не закрывать по времени
-    except (OSError, EOFError, NotifyError) as exc:
+        reply = bus.call(NAME, PATH, NAME, "Notify", "susssasa{sv}i", w.u32(0))   # 0 — не закрывать по времени
+        nid, server = reply.body.u32(), reply.sender
+    except (OSError, EOFError, NotifyError, *_MALFORMED) as exc:
         if bus:
             bus.close()
         raise NotifyError(f"уведомление не показано: {exc}") from exc
     LOG.debug("уведомление %s показано", nid)
     try:
-        bus.sock.settimeout(None)                          # человек может ответить и через час
+        bus.wait_forever()                                 # человек может ответить и через час
         while True:
-            m = bus.read()
-            if m.kind != SIGNAL:
-                continue
-            if m.member == "NameOwnerChanged":
+            # Сигнал, посланный прямо нам, шина доставит от кого угодно, поэтому смотрим на отправителя.
+            m = bus.next_signal()
+            if (m.sender, m.member) == (DBUS, "NameOwnerChanged"):
                 _name, old = m.body.string(), m.body.string()
-                if old:
+                if old == server:
                     LOG.warning("уведомление пропало без ответа: сервер уведомлений завершился")
                     return None
-            elif m.member in ("ActionInvoked", "NotificationClosed") and m.body.u32() == nid:
-                if m.member == "NotificationClosed":
-                    return None
-                return m.body.string()
-    except (OSError, EOFError) as exc:
+            elif (m.sender, m.interface) == (server, NAME) and m.member in ("ActionInvoked", "NotificationClosed"):
+                if m.body.u32() == nid:
+                    return m.body.string() if m.member == "ActionInvoked" else None
+    except (OSError, EOFError, *_MALFORMED) as exc:
         LOG.warning("уведомление пропало без ответа: %s", exc)
         return None
     finally:

@@ -148,22 +148,33 @@ def cmd_probe(args, paths: Paths) -> int:
     if args.json:
         print(json.dumps(snap, ensure_ascii=False, indent=1))
         return 0
-    _print_snapshot(snap, live=_live_ids(paths, proc), header="Сейчас открыто (ничего не записано):")
+    _print_snapshot(snap, Sessions(paths, proc), header="Сейчас открыто (ничего не записано):")
     return 0
 
 
-def _pane_lines(t: dict, live: set[str], commands: bool) -> list[str]:
+def _open_state(t: dict, look: Sessions) -> tuple[str, str]:
+    """Открыта ли сессия сейчас и что с ней можно сделать: «take», «manual» или ничего.
+    claude --resume для открытой или запускающейся сессии создал бы вторую копию."""
+    st = look.state(t["session_id"], name=t.get("name"))
+    if st.kind == "closed":
+        return "не открыта", "manual"
+    if st.kind != "moving":
+        return "сейчас открыта" + (" в другом терминале" if t.get("away") else ""), "take"
+    if any(s.pid == st.pid for s in look.live):   # держатель сам есть в реестре — значит, с другой сессией (/clear)
+        return f"не открыта; в её прежнем процессе ({st.pid}) теперь другой разговор", "manual"
+    return f"открывается или закрывается (процесс {st.pid})", ""
+
+
+def _pane_lines(t: dict, look: Sessions, commands: bool) -> list[str]:
     if t["kind"] == "claude":
-        state = "не открыта" if t["session_id"] not in live else (
-            "сейчас открыта в другом терминале" if t.get("away") else "сейчас открыта")
+        state, action = _open_state(t, look)
         label = plain(t.get("title") or t.get("name") or "")
         flags = (" " + " ".join(t.get("flags", []))) if t.get("flags") else ""
         extra = " (вторая сессия той же панели)" if t.get("extra") else ""
         lines = [f"Claude «{label}»{extra} — {short_path(t['cwd'])}; {_status(t)}; {state}",
                  f"    сессия {t['session_id']}{flags}"]
-        if commands:
-            # Для работающей сессии claude --resume открыл бы вторую копию.
-            lines.append("    забрать в этот терминал: claude-tabs take" if t["session_id"] in live
+        if commands and action:
+            lines.append("    забрать в этот терминал: claude-tabs take" if action == "take"
                          else f"    вручную: {manual_command(t)}")
         return lines
     prog = t.get("program")
@@ -193,7 +204,7 @@ def _print_group(num: int, panes: list, describe, current=None) -> None:
             print(f"        {extra}")
 
 
-def _print_snapshot(snap: dict, live: set[str], header: str, commands: bool = False) -> None:
+def _print_snapshot(snap: dict, look: Sessions, header: str, commands: bool = False) -> None:
     print(header)
     for wi, w in enumerate(snap.get("windows", [])):
         if not w["tabs"]:
@@ -204,19 +215,19 @@ def _print_snapshot(snap: dict, live: set[str], header: str, commands: bool = Fa
         split = "" if w.get("layout") else " (деление экрана в этом снимке не записано)"
         print(f"\nОкно {wi + 1}: {plural(len(groups), 'вкладка', 'вкладки', 'вкладок')}{split}")
         for gi, g in enumerate(groups):
-            _print_group(gi + 1, g, lambda t: _pane_lines(t, live, commands), current)
+            _print_group(gi + 1, g, lambda t: _pane_lines(t, look, commands), current)
     outside = snap.get("outside", [])
     if outside:
         print("\nВне вкладок Konsole (сами не открываются):")
         for o in outside:
+            state, action = _open_state(o, look)
             if o.get("kind") == "bg":
                 how = f"claude respawn {o.get('job_id') or o['session_id']}"
                 what = "фоновая сессия"
             else:
-                how = ("claude-tabs take" if o["session_id"] in live
-                       else f"cd -- {shlex.quote(o['cwd'])} && claude --resume {o['session_id']}")
+                how = {"take": "claude-tabs take", "": "второй раз её не открывайте",
+                       "manual": f"cd -- {shlex.quote(o['cwd'])} && claude --resume {o['session_id']}"}[action]
                 what = f"сессия ({o.get('kind') or '?'})"
-            state = "сейчас открыта" if o["session_id"] in live else "не открыта"
             print(f"  • {what} «{plain(o.get('name'))}» — {short_path(o['cwd'])}; {state}")
             print(f"      {how}")
 
@@ -269,7 +280,7 @@ def _resolve_entry(args_id: str | None, paths: Paths, proc: ProcFS, store: Store
 def cmd_show(args, paths: Paths) -> int:
     proc = ProcFS()
     store = Store(paths)
-    entry, live, choice = _resolve_entry(args.id, paths, proc, store)
+    entry, _live, _choice = _resolve_entry(args.id, paths, proc, store)
     if entry is None and not args.id:
         entries = store.entries()
         if not entries:
@@ -279,7 +290,7 @@ def cmd_show(args, paths: Paths) -> int:
         print("Восстанавливать по умолчанию нечего; показываю самый свежий снимок.\n")
     if entry is None:
         return 1
-    _print_snapshot(entry.snapshot, live, commands=True,
+    _print_snapshot(entry.snapshot, Sessions(paths, proc), commands=True,
                     header=f"Снимок {entry.id}: наблюдался {fmt_time(entry.first_seen)} – {fmt_time(entry.last_seen)}, "
                            f"{plural(entry.observations, 'раз', 'раза', 'раз')}.")
     return 0
@@ -370,8 +381,8 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
         _print_plan(plan)
         if not plan["windows"]:
             idle = {t["session_id"] for t in plan["skipped"]} - running_ids(paths, proc)
-            print("\nОткрывать нечего: " + ("остальные сессии из снимка сейчас заняты другим процессом (открываются или "
-                  "закрываются)." if idle else "все сессии из снимка уже работают."))
+            print("\nОткрывать нечего: " + ("все сессии из снимка открыты или заняты другими процессами. Подробнее: "
+                  f"claude-tabs show {entry.id}" if idle else "все сессии из снимка уже работают."))
             return 0
         if dry_run:
             print("\nЭто только план (--dry-run); ничего не открыто.")
@@ -400,9 +411,11 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
         unsettled = settle_check(paths, plan, launched, bus, proc)
         if unsettled is not None:
             failed += [t for t in unsettled if t not in failed]
-        # «Уже открытую» план пропустил, но она могла только запускаться и не открыться.
+        # Снимки, которые будут считаться восстановленными; при закреплении — и тот, что под ним.
+        done = [entry] + ([choice.base] if pinned and choice.base else [])
+        # Занятую сессию план пропустил, но она могла только запускаться и не открыться.
         seen = running_ids(paths, proc) | {t["session_id"] for t in plan_claude_tabs(plan)}
-        pending = [t for t in plan["skipped"] if t["session_id"] not in seen]
+        pending = {t["session_id"]: t for e in done for t in e.claude_tabs() if t["session_id"] not in seen}
         ok = n - len(failed)
         LOG.info("восстановление %s: запущено %s из %s", plan["id"], ok, n)
         print(f"\nЗапущено {ok} из {n}.")
@@ -410,8 +423,7 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
             for problem in info.get("problems", []):
                 print(f"  окно {info['window'] + 1}: {problem}.")
         if not failed and not pending and unsettled is not None:
-            done = [entry.id] + ([choice.base.id] if pinned and choice.base else [])
-            store.mark_resolved(done, "restored")
+            store.mark_resolved([e.id for e in done], "restored")
             pin = store.pinned()
             if pinned:
                 store.unpin(f"снимок {entry.id} восстановлен целиком", only_at=choice.pinned_at)
@@ -427,16 +439,20 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
             print("Снимок остаётся предложенным. Когда причина устранена, откройте недостающее командой\n"
                   f"  {retry}\n"
                   "(откроется только то, что ещё не работает; оболочки второй раз не открываются).")
-        for t in pending:
-            print(f"  «{_tab_name(t)}» я не открывал: когда я начинал, она была занята другим процессом, а сейчас не работает.")
-        busy = _live_ids(paths, proc) if failed else set()
+        for t in pending.values():
+            print(f"  «{_tab_name(t)}» я не открывал: она была занята другим процессом, и среди работающих её пока нет.")
+        look = Sessions(paths, proc) if failed else None
         for t in failed:
-            if t["session_id"] in busy:   # claude --resume открыл бы вторую копию
-                print(f"  «{_tab_name(t)}» открыта или ещё запускается, но не закрепилась в своей вкладке; "
-                      "второй раз её не открывайте. Найти и забрать: claude-tabs take")
-                continue
-            print(f"  не запустилась «{_tab_name(t)}»; посмотрите её вкладку или вручную:\n"
-                  f"    {manual_command(t)}")
+            kind = look.state(t["session_id"], name=t.get("name")).kind
+            if kind == "closed":
+                print(f"  не запустилась «{_tab_name(t)}»; посмотрите её вкладку или вручную:\n"
+                      f"    {manual_command(t)}")
+            elif kind == "moving":   # claude --resume открыл бы вторую копию
+                print(f"  «{_tab_name(t)}» ещё запускается: посмотрите её вкладку, Claude может ждать там ответа "
+                      "(например, о доверии к папке). Второй раз её не открывайте.")
+            else:
+                print(f"  «{_tab_name(t)}» открыта, но не в своей новой вкладке. Второй раз её не открывайте; "
+                      "найти и забрать: claude-tabs take")
         if from_prompt:
             from .prompt import notify_result
             notify_result(f"Открыто {ok} из {n} сессий Claude." + (" Подробности: claude-tabs status." if failed or pending else ""))

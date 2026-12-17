@@ -140,18 +140,25 @@ def looks_like_claude(argv: list[str]) -> bool:
     return os.path.basename(exe) == "claude" or "/claude/" in exe
 
 
-def live_sessions(sessions_dir: Path, proc: ProcFS) -> list[ClaudeSession]:
+def live_sessions(sessions_dir: Path, proc: ProcFS, unreadable: list | None = None) -> list[ClaudeSession]:
     """Сессии Claude Code, чьи процессы действительно живы.
 
     Живость — не «процесс с таким номером существует», а совпадение времени
     старта процесса (procStart) с /proc: номер мог достаться другому процессу,
     а файлы реестра после аварии остаются лежать до следующего запуска Claude.
+    В unreadable попадают процессы Claude, которые живы, но чью запись разобрать
+    не удалось (0 — не прочитан весь реестр): какая у них сессия, неизвестно.
     """
+    unreadable = [] if unreadable is None else unreadable
     own_ns = proc.pid_namespace()
     found: list[ClaudeSession] = []
     try:
-        files = sorted(sessions_dir.glob("*.json"))
-    except OSError:
+        files = sorted(sessions_dir / n for n in os.listdir(sessions_dir) if n.endswith(".json"))
+    except FileNotFoundError:
+        files = []
+    except OSError as exc:
+        LOG.warning("реестр Claude не прочитан: %s", exc)
+        unreadable.append(0)
         files = []
     for path in files:
         try:
@@ -160,6 +167,8 @@ def live_sessions(sessions_dir: Path, proc: ProcFS) -> list[ClaudeSession]:
             sid = str(data["sessionId"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             LOG.debug("реестр: пропускаю %s: %s", path.name, exc)
+            if not isinstance(exc, FileNotFoundError) and path.stem.isdigit() and looks_like_claude(proc.cmdline(int(path.stem))):
+                unreadable.append(int(path.stem))
             continue
         domain = data.get("pidDomain")
         if own_ns and isinstance(domain, str) and not domain.endswith(own_ns):

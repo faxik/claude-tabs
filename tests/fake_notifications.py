@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from claude_tabs.notifier import CALL, NAME, PATH, REPLY, ERROR, SIGNAL, Bus, Writer
@@ -27,10 +28,15 @@ def available() -> bool:
 
 class FakeNotifications:
     """react(server) вызывается, когда уведомление показано: в нём сервер отвечает
-    за человека — click(), close() или quit(). refuse — ответить ошибкой."""
+    за человека — click(), close() или quit(). before — то же, но до ответа на вызов.
+    refuse — ответить ошибкой, malformed — пустым ответом, silent — слать посторонние
+    сигналы вместо ответа, caps — что сервер умеет."""
 
-    def __init__(self, react=None, refuse=False, serve=True):
-        self.react, self.refuse, self.serve = react, refuse, serve
+    def __init__(self, react=None, refuse=False, serve=True, before=None, malformed=False, silent=False,
+                 caps=("body", "actions")):
+        self.react, self.refuse, self.serve, self.before = react, refuse, serve, before
+        self.malformed, self.silent, self.caps = malformed, silent, caps
+        self.client = None                # имя того, кто попросил показать уведомление
         self.shown: list[dict] = []
 
     def __enter__(self):
@@ -52,7 +58,7 @@ class FakeNotifications:
             self.bus = Bus(self.address, timeout=10)
             self.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su",
                           Writer().string(NAME).u32(0))
-            self.bus.sock.settimeout(None)
+            self.bus.wait_forever()
             threading.Thread(target=self._loop, daemon=True).start()
         return self
 
@@ -68,18 +74,29 @@ class FakeNotifications:
         try:
             while True:
                 m = self.bus.read()
+                if m.kind == CALL and m.member == "GetCapabilities":
+                    w = Writer()
+                    with w.array(4):
+                        for cap in self.caps:
+                            w.string(cap)
+                    self.bus.send(REPLY, destination=m.sender, reply_to=m.serial, signature="as", body=w)
                 if m.kind != CALL or m.member != "Notify":
+                    continue
+                self.client = m.sender
+                while self.silent:
+                    self.close(nid=7)
+                    time.sleep(0.02)
+                if self.malformed:
+                    self.bus.send(REPLY, destination=m.sender, reply_to=m.serial)
                     continue
                 if self.refuse:
                     self.bus.send(ERROR, destination=m.sender, reply_to=m.serial, error="org.example.Refused")
                     continue
                 r = m.body
                 app, _replaces, icon, summary, body = r.string(), r.u32(), r.string(), r.string(), r.string()
-                end = r.u32() + r.pos
-                actions = []
-                while r.pos < end:
-                    actions.append(r.string())
-                self.shown.append({"app": app, "icon": icon, "summary": summary, "body": body, "actions": actions})
+                self.shown.append({"app": app, "icon": icon, "summary": summary, "body": body, "actions": r.strings()})
+                if self.before:
+                    self.before(self)
                 self.bus.send(REPLY, destination=m.sender, reply_to=m.serial, signature="u", body=Writer().u32(NID))
                 if self.react:
                     self.react(self)

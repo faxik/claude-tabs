@@ -121,12 +121,15 @@ def _marks_dir(paths: Paths) -> Path:
 
 
 def _mark_holder(data: dict, proc: ProcFS) -> int | None:
-    """Процесс из отметки, если он жив и это тот самый процесс."""
-    boot = data.get("boot_id")
-    if boot is not None and boot != proc.boot_id():
+    """Процесс из отметки, если он жив и это тот самый процесс. OSError — процесс
+    есть, но сведения о нём не читаются: ответить нельзя."""
+    boot, now = data.get("boot_id"), proc.boot_id()
+    if boot != now and None not in (boot, now) and "unknown" not in (boot, now):   # unknown: ProcFS не прочитал
         return None
     pid = int(data["pid"])
     st = proc.stat(pid)
+    if st is None and (proc.root / str(pid)).exists():
+        raise OSError(f"сведения о процессе {pid} не читаются")
     return pid if st and st.start == str(data.get("start")) and st.state not in ("Z", "X") else None
 
 
@@ -232,13 +235,15 @@ class Sessions:
     """Одно чтение реестра Claude, отметок запуска, записей переноса и командных
     строк. Само не обновляется: чтобы узнать, что изменилось, его создают заново."""
 
-    def __init__(self, paths: Paths, proc: ProcFS):
+    def __init__(self, paths: Paths, proc: ProcFS, strict: bool = False):
+        """strict — для тех, кто перепишет записи переноса: не прочитались — OSError."""
         self.paths, self.proc = paths, proc
-        self.live = live_sessions(paths.sessions_dir, proc)
+        self.unreadable: list[int] = []      # работающие Claude, чья сессия неизвестна (см. live_sessions)
+        self.live = live_sessions(paths.sessions_dir, proc, self.unreadable)
         self.ppid = proc.ppid_map()
         self._argv = {pid: proc.cmdline(pid) for pid in self.ppid}
         self.boot_id = proc.boot_id()
-        self.records = read_records(paths)
+        self.records = read_records(paths, strict)
         self._live_ids = {s.session_id for s in self.live}
         self._holders = self._read_marks()
         self._starting: dict[str, list[int]] = {}
@@ -274,11 +279,11 @@ class Sessions:
         """Процессы Claude, которых нет в реестре, по сессии из их командной
         строки. Так видна копия, открытая вручную (claude --resume ID): в реестр
         она попадает не сразу, а пока ждёт ответа о доверии к папке — не меньше
-        15 секунд (замерено). Обёртка над этой же работающей сессией сюда не
-        входит. Если под процессом работает другая сессия, он записывается в
-        _hidden: это или обёртка, под которой сменился разговор, или сама
-        сессия, которая закрывается, а под ней — запущенный ею Claude. Различить
-        их нельзя, поэтому открывать названную сессию нельзя тоже."""
+        15 секунд (замерено). Если под процессом уже работает какая-то сессия, он
+        записывается в _hidden: это или обёртка над нею, или названная сессия,
+        которая закрывается, а под ней — запущенный ею Claude. Различить их
+        нельзя, поэтому названную сессию, если её самой в реестре нет, открывать
+        нельзя тоже."""
         registered = {s.pid for s in self.live}
         # Claude открывает сессию и по названию: название — это все сессии с ним.
         by_name: dict[str, set[str]] = {}
@@ -291,11 +296,9 @@ class Sessions:
             named = named_session(self._argv[pid]) if self._is_claude(pid) else None
             if not named:
                 continue
-            held = self._held_by(pid)
-            if held and named in (held.session_id, held.name):
-                continue
+            found = self._starting if self._held_by(pid) is None else self._hidden
             for sid in sorted(by_name.get(named, set()) | {named}):
-                (self._hidden if held else self._starting).setdefault(sid, []).append(pid)
+                found.setdefault(sid, []).append(pid)
 
     def state(self, sid: str, me: int | None = None, name: str | None = None) -> SessionState:
         """Что с сессией для процесса me (None — для постороннего). name — её
@@ -333,9 +336,11 @@ class Sessions:
 
     def flags(self, session: ClaudeSession) -> tuple[list[str], list[str]] | None:
         """Ключи запуска — переносимые и имена теряющихся — из командной строки,
-        которую набрал человек: верхней в цепочке. None — прочитать её не успели."""
-        argv = self._argv.get(self.chain(session)[-1])
-        return split_flags(argv, session.cwd) if argv else None
+        которую набрал человек: верхней в цепочке. None — прочитать её не успели
+        (или следующую над ней: вдруг это обёртка, и ключи у неё)."""
+        top = self.chain(session)[-1]
+        argv = self._argv.get(top)
+        return split_flags(argv, session.cwd) if argv and self._argv.get(self.ppid.get(top)) != [] else None
 
     def ancestors(self, pid: int) -> list[int]:
         """Процесс и его предки, снизу вверх."""
@@ -427,21 +432,22 @@ def claim(paths: Paths, proc: ProcFS, sid: str, name: str | None = None) -> Sess
     Открывать её можно, только если ответ — mine. Повторный вызов — перепроверка.
     ClaimError — узнать не удалось, открывать нельзя."""
     holder = mark(paths, sid, proc)
-    state = Sessions(paths, proc).state(sid, me=os.getpid(), name=name)
-    if state.kind == "closed":   # держатель, не отдавший отметку, завершился, пока мы читали
-        return SessionState("moving", pid=holder)
-    if state.kind != "mine":
-        return state
-    # Реестр — ещё раз и последним: копия, в командной строке которой сессии нет
-    # (claude -c), видна только там и могла появиться, пока читалось остальное.
     for attempt in range(3):
+        if attempt:
+            time.sleep(0.05)     # Claude мог как раз дописывать свою запись; после паузы читаем всё заново
+        state = Sessions(paths, proc).state(sid, me=os.getpid(), name=name)
+        if state.kind == "closed":   # держатель, не отдавший отметку, завершился, пока мы читали
+            return SessionState("moving", pid=holder)
+        if state.kind != "mine":
+            return state
+        # Реестр — ещё раз и последним: копия, в командной строке которой сессии нет
+        # (claude -c), видна только там и могла появиться, пока читалось остальное.
         unreadable: list[int] = []
         for s in live_sessions(paths.sessions_dir, proc, unreadable):
             if s.session_id == sid:
                 return SessionState("running", s, s.pid)
         if not unreadable:
             return state
-        time.sleep(0.05)         # Claude мог как раз дописывать свою запись
     raise ClaimError(f"не прочитать, какую сессию ведёт Claude (процесс {unreadable[0]})" if unreadable[0] else
                      "не прочитать список работающих сессий Claude")
 

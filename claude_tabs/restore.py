@@ -595,7 +595,7 @@ def run_tab(paths: Paths, plan_id: str, ref: str, proc: ProcFS, out=sys.stdout,
     if not os.path.isdir(cwd):
         LOG.warning("вкладка %s/%s: папки %s нет, сессия %s не запущена", plan_id, ref, cwd, sid)
         print(f"claude-tabs: папки {cwd} больше нет, поэтому сессию «{label}» я не запускаю:\n"
-              f"в другой папке Claude работал бы не с теми файлами. Если папка переехала:\n"
+              f"в другой папке Claude работал бы не с теми файлами. Если папка переехала, а сессия нигде не открыта:\n"
               f"  cd <новая папка> && claude --resume {sid}", file=out)
         return 3
     # После exec номер процесса остаётся номером самого Claude, поэтому отметка

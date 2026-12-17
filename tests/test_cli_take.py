@@ -71,6 +71,17 @@ class CliTakeTest(Base):
         self.assertEqual((text.count("сейчас открыта"), text.count("claude-tabs take")), (2, 2))
         self.assertNotIn("claude --resume", text)
 
+    def test_show_is_careful_when_it_cannot_know(self):
+        self.fs.process(300, 100, ["claude", "-c"], start=5)
+        (self.fs.sessions / "300.json").write_text("{")                           # работает, но с чем — неизвестно
+        self.assertNotIn("claude --resume", self.show())
+        self.fs.session(300, "x", start=5)
+        self.fs.process(301, 1, ["claude", "-c"], start=5)
+        self.fs.session(301, "x", start=5)
+        text = self.show()
+        self.assertIn("открыта дважды", text)
+        self.assertNotIn("claude-tabs take", text)                                # take такую не отдаст
+
     def test_show_after_clear_does_not_call_the_old_conversation_open(self):
         self.fs.process(300, 100, ["claude"], start=5)
         mark(self.paths, "x", self.proc, pid=300)
@@ -79,6 +90,22 @@ class CliTakeTest(Base):
         self.assertIn("теперь другой разговор", text)
         self.assertNotIn("сейчас открыта", text)
         self.assertIn("claude --resume x", text)
+
+    def test_pin_is_kept_when_its_session_ended_while_konsole_was_answering(self):
+        store = Store(self.paths)
+        entry, _ = store.record(snap([["x"]], "old-boot", 10))
+        store.pin(entry, "old-boot")
+        self.fs.process(300, 100, ["claude"], start=5)
+        self.fs.session(300, "x", start=5)
+        fs = self.fs
+
+        class Slow(Bus):
+            def session_info(self, service, s):
+                fs.kill(300)
+                return super().session_info(service, s)
+        with mock.patch.object(cli, "KonsoleBus", lambda: Slow([tab("1", 100)])):
+            self.save()
+        self.assertIsNotNone(Store(self.paths).pinned())
 
     def test_pin_is_kept_while_its_session_is_only_starting(self):
         store = Store(self.paths)

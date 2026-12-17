@@ -96,7 +96,8 @@ class NotifierTest(unittest.TestCase):
             def once(bus):
                 monkey.stop()
                 m = real(bus)
-                m.sender, m.member, m.body = "org.freedesktop.DBus", "NameOwnerChanged", notifier.Reader(bytes(w.data), "<")
+                m.sender, m.member, m.signature = "org.freedesktop.DBus", "NameOwnerChanged", "sss"
+                m.body = notifier.Reader(bytes(w.data), "<")
                 return m
             monkey = mock.patch.object(Bus, "next_signal", once)
             monkey.start()
@@ -117,8 +118,40 @@ class NotifierTest(unittest.TestCase):
             server.silent = False
 
     def test_malformed_reply_is_an_error(self):
-        with FakeNotifications(malformed=True) as server, self.assertRaises(NotifyError):
-            self.ask(server)
+        for how in ((None, None), ("s", Writer().string("abc")), ("u", Writer().u32(0))):
+            with self.subTest(how[0]), FakeNotifications(malformed=how) as server, self.assertRaises(NotifyError):
+                self.ask(server)
+
+    def test_server_replaced_after_the_question_about_buttons(self):
+        """Новый сервер кнопок может не уметь: показывать надо тому, кого спросили."""
+        others = []
+
+        def replace(s):
+            s.release()
+            other = Bus(s.address, timeout=5)
+            s.own(other)
+            other.wait_forever()
+            others.append(other)
+
+            def serve():
+                try:
+                    while True:
+                        m = other.read()
+                        if m.member == "Notify":
+                            other.send(notifier.REPLY, destination=m.sender, reply_to=m.serial, signature="u", body=Writer().u32(43))
+                except (OSError, EOFError):
+                    pass
+            threading.Thread(target=serve, daemon=True).start()
+        with FakeNotifications(lambda s: s.click("restore"), on_caps=replace) as server:
+            self.assertEqual(self.ask(server), "restore")
+            others[0].close()
+
+    def test_restart_of_the_server_before_the_show_is_not_its_end(self):
+        def restart(s):
+            s.release()
+            s.own()
+        with FakeNotifications(lambda s: s.click("restore"), on_caps=restart) as server:
+            self.assertEqual(self.ask(server), "restore")
 
     def test_second_address_is_tried_when_the_first_is_dead(self):
         with FakeNotifications(lambda s: s.click("restore")) as server:
@@ -130,7 +163,7 @@ class NotifierTest(unittest.TestCase):
         made = []
         real = notifier._connect
         with mock.patch.object(notifier, "_connect", lambda *a: made.append(real(*a)) or made[-1]):
-            for how in ({"react": lambda s: s.click("restore")}, {"refuse": True}, {"malformed": True}):
+            for how in ({"react": lambda s: s.click("restore")}, {"refuse": True}, {"malformed": (None, None)}):
                 with FakeNotifications(**how) as server:
                     made.clear()                                 # соединение самого сервера
                     try:

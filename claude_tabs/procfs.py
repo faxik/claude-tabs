@@ -140,6 +140,19 @@ def looks_like_claude(argv: list[str]) -> bool:
     return os.path.basename(exe) == "claude" or "/claude/" in exe
 
 
+def _may_be_live(path: Path, proc: ProcFS) -> bool:
+    """Может ли неразобранная запись реестра принадлежать работающему Claude, а не
+    остаться от прежнего процесса с тем же номером."""
+    if not (path.stem.isascii() and path.stem.isdigit()) or not looks_like_claude(proc.cmdline(int(path.stem))):
+        return False
+    try:
+        start = json.loads(path.read_text()).get("procStart")
+    except (OSError, ValueError, AttributeError):
+        return True
+    st = proc.stat(int(path.stem))
+    return start is None or st is None or str(start) == st.start
+
+
 def live_sessions(sessions_dir: Path, proc: ProcFS, unreadable: list | None = None) -> list[ClaudeSession]:
     """Сессии Claude Code, чьи процессы действительно живы.
 
@@ -167,7 +180,7 @@ def live_sessions(sessions_dir: Path, proc: ProcFS, unreadable: list | None = No
             sid = str(data["sessionId"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             LOG.debug("реестр: пропускаю %s: %s", path.name, exc)
-            if not isinstance(exc, FileNotFoundError) and path.stem.isdigit() and looks_like_claude(proc.cmdline(int(path.stem))):
+            if not isinstance(exc, FileNotFoundError) and _may_be_live(path, proc):
                 unreadable.append(int(path.stem))
             continue
         domain = data.get("pidDomain")

@@ -123,7 +123,7 @@ def cmd_save(args, paths: Paths) -> int:
         pin = store.pinned()
         # Снять закрепление можно, только когда его сессии действительно работают:
         # застрявшая на запуске (в пути) ещё может не открыться.
-        if pin and pin.boot_id != snap["boot_id"] and not restorable(pin.entry, {s.session_id for s in look.live}):
+        if pin and pin.boot_id != snap["boot_id"] and not restorable(pin.entry, running_ids(paths, proc)):
             store.unpin(f"после перезагрузки все сессии закреплённого снимка {pin.entry.id} снова работают")
         if created:
             LOG.info("новый состав — %s", msg)
@@ -157,8 +157,12 @@ def _open_state(t: dict, look: Sessions) -> tuple[str, str]:
     claude --resume для открытой или запускающейся сессии создал бы вторую копию."""
     st = look.state(t["session_id"], name=t.get("name"))
     if st.kind == "closed":
+        if look.unreadable:
+            return "среди открытых не видна, но запись одного из работающих Claude не прочиталась", ""
         return "не открыта", "manual"
-    if st.kind != "moving":
+    if st.kind == "double":
+        return "открыта дважды, закройте одну из копий", ""
+    if st.kind == "running":
         return "сейчас открыта" + (" в другом терминале" if t.get("away") else ""), "take"
     if any(s.pid == st.pid for s in look.live):   # держатель сам есть в реестре — значит, с другой сессией (/clear)
         return f"не открыта; в её прежнем процессе ({st.pid}) теперь другой разговор", "manual"
@@ -443,16 +447,16 @@ def do_restore(paths: Paths, entry, yes: bool, dry_run: bool, all_windows: bool,
             print(f"  «{_tab_name(t)}» я не открывал: она была занята другим процессом, и среди работающих её пока нет.")
         look = Sessions(paths, proc) if failed else None
         for t in failed:
-            kind = look.state(t["session_id"], name=t.get("name")).kind
-            if kind == "closed":
+            state, action = _open_state(t, look)
+            if action == "manual":
                 print(f"  не запустилась «{_tab_name(t)}»; посмотрите её вкладку или вручную:\n"
                       f"    {manual_command(t)}")
-            elif kind == "moving":   # claude --resume открыл бы вторую копию
-                print(f"  «{_tab_name(t)}» ещё запускается: посмотрите её вкладку, Claude может ждать там ответа "
-                      "(например, о доверии к папке). Второй раз её не открывайте.")
+            elif action == "take":
+                print(f"  «{_tab_name(t)}» открыта, но в свою новую вкладку не попала или попала слишком поздно. "
+                      "Второй раз её не открывайте; найти и забрать: claude-tabs take")
             else:
-                print(f"  «{_tab_name(t)}» открыта, но не в своей новой вкладке. Второй раз её не открывайте; "
-                      "найти и забрать: claude-tabs take")
+                print(f"  «{_tab_name(t)}»: {state}. Посмотрите её вкладку: Claude может ждать там ответа, например о "
+                      "доверии к папке. Второй раз её не открывайте.")
         if from_prompt:
             from .prompt import notify_result
             notify_result(f"Открыто {ok} из {n} сессий Claude." + (" Подробности: claude-tabs status." if failed or pending else ""))

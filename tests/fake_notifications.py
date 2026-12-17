@@ -29,12 +29,13 @@ def available() -> bool:
 class FakeNotifications:
     """react(server) вызывается, когда уведомление показано: в нём сервер отвечает
     за человека — click(), close() или quit(). before — то же, но до ответа на вызов.
-    refuse — ответить ошибкой, malformed — пустым ответом, silent — слать посторонние
+    on_caps — то же, но до ответа на вопрос о возможностях.
+    refuse — ответить ошибкой, malformed — таким ответом (вид, тело), silent — слать посторонние
     сигналы вместо ответа, caps — что сервер умеет."""
 
-    def __init__(self, react=None, refuse=False, serve=True, before=None, malformed=False, silent=False,
+    def __init__(self, react=None, refuse=False, serve=True, before=None, on_caps=None, malformed=None, silent=False,
                  caps=("body", "actions")):
-        self.react, self.refuse, self.serve, self.before = react, refuse, serve, before
+        self.react, self.refuse, self.serve, self.before, self.on_caps = react, refuse, serve, before, on_caps
         self.malformed, self.silent, self.caps = malformed, silent, caps
         self.client = None                # имя того, кто попросил показать уведомление
         self.shown: list[dict] = []
@@ -56,8 +57,7 @@ class FakeNotifications:
         self.address = self.daemon.stdout.readline().strip()
         if self.serve:
             self.bus = Bus(self.address, timeout=10)
-            self.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su",
-                          Writer().string(NAME).u32(0))
+            self.own()
             self.bus.wait_forever()
             threading.Thread(target=self._loop, daemon=True).start()
         return self
@@ -75,6 +75,8 @@ class FakeNotifications:
             while True:
                 m = self.bus.read()
                 if m.kind == CALL and m.member == "GetCapabilities":
+                    if self.on_caps:
+                        self.on_caps(self)
                     w = Writer()
                     with w.array(4):
                         for cap in self.caps:
@@ -87,7 +89,8 @@ class FakeNotifications:
                     self.close(nid=7)
                     time.sleep(0.02)
                 if self.malformed:
-                    self.bus.send(REPLY, destination=m.sender, reply_to=m.serial)
+                    signature, reply = self.malformed
+                    self.bus.send(REPLY, destination=m.sender, reply_to=m.serial, signature=signature, body=reply)
                     continue
                 if self.refuse:
                     self.bus.send(ERROR, destination=m.sender, reply_to=m.serial, error="org.example.Refused")
@@ -102,6 +105,14 @@ class FakeNotifications:
                     self.react(self)
         except (OSError, EOFError):
             pass
+
+    def own(self, bus=None):
+        (bus or self.bus).call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su",
+                               Writer().string(NAME).u32(0))
+
+    def release(self):
+        self.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReleaseName", "s",
+                      Writer().string(NAME))
 
     def _signal(self, member, signature, body):
         self.bus.send(SIGNAL, path=PATH, interface=NAME, member=member, signature=signature, body=body)

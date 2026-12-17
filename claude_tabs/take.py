@@ -124,8 +124,7 @@ def _row(session_id: str, look: Sessions, tab: str, name: str | None, cwd: str, 
     row = Row(session_id, tab, name, state, cwd, session=session, away=away, window_name=tab if custom else name,
               title=plain(title))
     if session:
-        known = look.records.get(session_id)
-        row.flags, row.lost = look.flags(session) or (list(known.flags) if known else [], [])
+        row.flags, row.lost = look.flags(session) or ([], [])   # не прочитались — transfer откажет
         st = look.proc.stat(session.pid)
         row.start = st.start if st else None
     elif session_id in look.records:
@@ -277,6 +276,9 @@ def preflight(row: Row) -> None:
 
 def _recheck(row: Row, look: Sessions) -> ClaudeSession | None:
     """Сессия сейчас та же и в том же состоянии, что видел человек (или уже свободна)."""
+    if look.unreadable:      # claim откажет тоже, но тогда сессия была бы уже закрыта
+        raise Refused(f"не прочитать, какую сессию ведёт Claude{f' (процесс {look.unreadable[0]})' if look.unreadable[0] else ''}; "
+                      "вдруг это её вторая копия. Запустите claude-tabs take ещё раз.")
     state, session = state_of(row.session_id, look)
     if STATES[state].refusal:
         raise Refused(STATES[state].refusal)
@@ -341,9 +343,9 @@ def _notify_terminal(terminal: int | None) -> None:
         os.close(terminal)
 
 
-def _nobody_else(paths: Paths, proc: ProcFS, sid: str) -> None:
+def _nobody_else(paths: Paths, proc: ProcFS, sid: str, name: str) -> None:
     """Последняя проверка перед запуском: сессия теперь за нами и больше ни за кем."""
-    state = claim(paths, proc, sid)
+    state = claim(paths, proc, sid, name=name)
     if state.kind == "moving":
         raise Refused(f"её уже открывает другой терминал или восстановление вкладок (процесс {state.pid})")
     if state.kind != "mine":
@@ -362,8 +364,13 @@ def transfer(paths: Paths, row: Row, proc: ProcFS, *, out=sys.stdout, execvp=os.
     stop_key = signal.signal(signal.SIGTSTP, signal.SIG_IGN)
     terminal = None
     try:
-        look = Sessions(paths, proc)
+        try:
+            look = Sessions(paths, proc, strict=True)
+        except OSError as exc:
+            raise Refused(f"не удалось прочитать, где её место ({exc}); сессия не тронута") from exc
         session = _recheck(row, look)
+        if session and look.flags(session) != (row.flags, row.lost):
+            raise Refused("не удалось точно узнать её ключи запуска; сессия не тронута. Запустите claude-tabs take ещё раз.")
         rec = look.record_of(session) if session else look.records.get(row.session_id)
         now = time.time()
         # Название — как есть, а не как показано в списке: по нему узнаётся копия,
@@ -382,7 +389,7 @@ def transfer(paths: Paths, row: Row, proc: ProcFS, *, out=sys.stdout, execvp=os.
         fd, terminal = terminal, None      # дальше дескриптор закрывает _notify_terminal
         _notify_terminal(fd)
         rename(row.window_name)
-        _nobody_else(paths, proc, row.session_id)
+        _nobody_else(paths, proc, row.session_id, name)
         # Блокировка снимается самой заменой процесса: её дескриптор не наследуется.
         return start_claude(row.session_id, row.flags, row.cwd, row.name, out=out, execvp=execvp,
                             before_exec=lambda: signal.signal(signal.SIGTSTP, stop_key))

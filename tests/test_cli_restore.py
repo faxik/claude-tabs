@@ -8,7 +8,7 @@ from unittest import mock
 from claude_tabs import cli
 from claude_tabs.common import Paths
 from claude_tabs.procfs import ProcFS
-from claude_tabs.sessions import mark
+from claude_tabs.sessions import Sessions, SessionState, mark
 from claude_tabs.store import Store
 from tests.test_store import snap
 
@@ -133,7 +133,13 @@ class DoRestoreResolutionTest(unittest.TestCase):
             {"window": 0, "service": "new", "problems": []}]
         self.assertEqual(self.run_restore({"x": False, "y": True}, []), 3)
         self.assertNotIn("claude --resume x", self.out)
-        self.assertIn("ещё запускается", self.out)
+        self.assertIn("открывается или закрывается", self.out)
+
+    def test_session_open_in_another_pane_is_offered_to_take(self):
+        with mock.patch.object(Sessions, "state", lambda *a, **kw: SessionState("running")):
+            self.assertEqual(self.run_restore({"x": False, "y": True}, []), 3)
+        self.assertNotIn("claude --resume x", self.out)
+        self.assertIn("claude-tabs take", self.out)
 
     def test_snapshot_under_the_pin_waits_for_its_own_sessions_too(self):
         """Закреплён снимок с x; под ним — снимок с x и w. w занята, поэтому в план не попала вовсе."""

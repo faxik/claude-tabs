@@ -170,14 +170,46 @@ class OpenHereTest(Base):
         self.assertEqual(claim(self.paths, self.proc, "S", name="Почта"), SessionState("moving", pid=300))
         self.assertEqual(claim(self.paths, self.proc, "S", name="Другая").kind, "mine")
 
-    def test_namesake_of_a_running_session_is_not_blocked_by_its_wrapper(self):
-        """Обёртка открыла по названию S, и она работает: закрытая сессия с тем же названием свободна."""
-        self.record(sid="T")                                                     # тоже «Почта»
+    def test_child_with_the_same_name_does_not_prove_which_session_it_is(self):
+        """Под закрывающейся «Почтой» работает другая «Почта»: первая ещё пишет журнал."""
         self.fs.process(300, 1, ["claude", "--resume", "Почта"], start=5)
-        self.fs.process(301, 300, ["/x/claude/versions/2"], start=6)
-        self.assertEqual(claim(self.paths, self.proc, "T", name="Почта").kind, "moving")   # ещё неизвестно, какая из двух
-        self.fs.session(301, "S", start=6, name="Почта")
-        self.assertEqual(claim(self.paths, self.proc, "T", name="Почта").kind, "mine")
+        self.fs.process(301, 300, ["claude", "-p", "x"], start=6)
+        self.fs.session(301, "T", start=6, name="Почта")
+        self.assertEqual(claim(self.paths, self.proc, "S", name="Почта"), SessionState("moving", pid=300))
+        self.assertEqual(claim(self.paths, self.proc, "T", name="Почта").kind, "running")
+
+    def test_pause_for_a_torn_entry_is_followed_by_a_complete_reading(self):
+        """Пока ждали, чтобы чужая запись дописалась, нашу сессию открыли командой."""
+        self.fs.process(400, 1, ["claude"], start=5)
+        self.fs.session(400, "other", start=5)
+        entry = self.fs.sessions / "400.json"
+        good = entry.read_text()
+        entry.write_text(good[:20])
+
+        def meanwhile(_):
+            if not (self.fs.proc / "300").exists():
+                self.by_hand()
+            entry.write_text(good)
+        with mock.patch.object(sessions.time, "sleep", meanwhile):
+            self.assertEqual(claim(self.paths, self.proc, "S"), SessionState("moving", pid=300))
+
+    def test_leftover_of_another_process_is_not_an_unreadable_entry(self):
+        self.fs.process(400, 1, ["claude"], start=9)
+        (self.fs.sessions / "400.json").write_text('{"pid": 400, "procStart": "5"}')   # номер достался новому Claude
+        (self.fs.sessions / "²").with_suffix(".json").write_text("{")
+        self.assertEqual(claim(self.paths, self.proc, "S").kind, "mine")
+        (self.fs.sessions / "400.json").write_text('{"pid": 400, "procStart": "9"}')   # контроль: его собственная
+        with self.assertRaises(ClaimError):
+            claim(self.paths, self.proc, "T")
+
+    def test_holder_that_cannot_be_examined_is_not_dead(self):
+        self.fs.process(300, 1, ["python3", "claude-tabs", "take"], start=5)
+        mark(self.paths, "S", self.proc, pid=300)
+        with mock.patch.object(ProcFS, "boot_id", lambda self: "unknown"):
+            self.assertEqual(claim(self.paths, self.proc, "S").kind, "moving")
+        (self.fs.proc / "300" / "stat").chmod(0)
+        with self.assertRaises(ClaimError):
+            claim(self.paths, self.proc, "S")
 
     def test_holder_gone_between_the_mark_and_the_reading_is_still_a_refusal(self):
         self.launching()
@@ -297,6 +329,20 @@ class FlagsTest(Base):
         self.assertEqual(look.flags(look.live[0])[0], ["--model", "sonnet"])
         refresh_records(self.paths, self.proc, set(), now=2000.0, look=look)
         self.assertEqual(read_records(self.paths)["S"].flags, ["--model", "sonnet"])
+
+    def test_unreadable_wrapper_means_unknown_flags_not_none(self):
+        self.record()
+        self.fs.process(300, 1, ["claude", "--model", "sonnet"], start=5)
+        self.fs.process(301, 300, ["/x/claude/versions/2"], start=6)
+        self.fs.session(301, "S", start=6)
+
+        class Dying(ProcFS):
+            def cmdline(self, pid):
+                return [] if pid == 300 else super().cmdline(pid)
+        look = Sessions(self.paths, Dying(self.fs.proc))
+        self.assertIsNone(look.flags(look.live[0]))
+        refresh_records(self.paths, self.proc, set(), now=2000.0, look=look)
+        self.assertEqual(read_records(self.paths)["S"].flags, ["--model", "opus"])
 
     def test_unreadable_command_line_keeps_the_recorded_flags(self):
         self.record()

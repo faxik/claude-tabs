@@ -132,12 +132,6 @@ class StateTest(TakeBase):
             snap = observe(bus([tab("1", 100)]), Sessions(self.paths, self.proc))
             self.assertEqual([t["kind"] for t in snap["windows"][0]["tabs"]], [kind])
 
-    def test_unread_command_line_shows_the_recorded_flags(self):
-        self.record(sid="S")
-        self.claude(301, "S", parent=1)
-        with mock.patch.object(Sessions, "flags", lambda self, s: None):
-            self.assertEqual(self.row().flags, ["--model", "opus"])
-
     def test_double_has_no_number(self):
         self.claude(201, "S")
         self.claude(202, "S", parent=1)
@@ -287,6 +281,47 @@ class TransferTest(TakeBase):
             self.move(row)
         self.assertIn("закрылась сама", str(e.exception))
         self.assertEqual(self.log, [])
+
+    def test_unknown_flags_are_a_refusal_while_the_session_is_alive(self):
+        """Ключи не прочитались: открыть без них или с прежними значило бы сменить права сессии молча."""
+        self.record(sid="S")
+        self.claude(301, "S", parent=1, argv=("claude", "--permission-mode", "plan"))
+        with mock.patch.object(Sessions, "flags", lambda self, s: None):
+            blind = self.row()
+            with self.assertRaises(take.Refused):
+                self.move(self.row())
+        with self.assertRaises(take.Refused):
+            self.move(blind)                                     # в списке не прочитались, теперь читаются
+        self.assertEqual(self.log, [])
+        self.assertEqual(read_records(self.paths)["S"].flags, ["--model", "opus"])
+
+    def test_unreadable_registry_or_records_are_a_refusal_while_the_session_is_alive(self):
+        self.record(sid="S")
+        self.claude(301, "S", parent=1)
+        row = self.row()
+        self.fs.process(400, 1, ["claude"], start=400)
+        (self.fs.sessions / "400.json").write_text("{")
+        with self.assertRaises(take.Refused) as e:
+            self.move(row)
+        self.assertIn("400", str(e.exception))
+        (self.fs.sessions / "400.json").unlink()
+        self.paths.taken_file.chmod(0)
+        with self.assertRaises(take.Refused):
+            self.move(row)
+        self.paths.taken_file.chmod(0o600)
+        self.assertEqual(self.log, [])
+        self.assertEqual(read_records(self.paths)["S"].title, "photoalbum")
+        self.assertEqual(self.move(row), 0)                      # контроль
+
+    def test_last_check_knows_the_name_even_without_the_records(self):
+        self.claude(201, "S", name="Проект  Альфа")
+
+        def by_name(name):
+            self.paths.taken_file.unlink()
+            self.fs.process(500, 1, ["claude", "--resume", "Проект  Альфа"], start=500)
+        with self.assertRaises(take.Refused):
+            self.move(self.row(), rename=by_name)
+        self.assertNotIn("exec", [e[0] for e in self.log])
 
     def test_unknown_holder_at_the_last_check_is_a_refusal(self):
         self.claude(201, "S")

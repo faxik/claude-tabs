@@ -15,6 +15,7 @@ import os
 import socket
 import struct
 import time
+from collections import deque
 from contextlib import contextmanager
 from urllib.parse import unquote
 
@@ -110,10 +111,11 @@ class Message:
             r.pos += 1
             kind = r.signature()
             if kind not in ("s", "o", "g", "u"):
-                break                       # поле, которого мы не знаем; нужные нам идут раньше
+                break                       # длины незнакомого поля не узнать; без нужных полей сообщение не подойдёт
             fields[code] = r.u32() if kind == "u" else r.signature() if kind == "g" else r.string()
         self.interface, self.member = fields.get(2), fields.get(3)
         self.error, self.reply_to, self.sender = fields.get(4), fields.get(5), fields.get(7)
+        self.signature = fields.get(8, "")
         self.body = Reader(data[body_at:], order)
 
 
@@ -122,8 +124,8 @@ class Bus:
 
     def __init__(self, address: str, timeout: float | None = None):
         self.deadline = None if timeout is None else time.monotonic() + timeout
-        self.signals: list[Message] = []    # пришли, пока ждали ответа на вызов
-        self.sock = _connect(address, timeout)
+        self.signals: deque[Message] = deque()    # пришли, пока ждали ответа на вызов
+        self.sock = _connect(address, self._left)
         try:
             self.buf, self.serial = b"", 0
             self.sock.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
@@ -149,12 +151,17 @@ class Bus:
             pass
         self.sock.close()
 
+    def _left(self) -> float | None:
+        """Сколько осталось до срока; он общий, и поток чужих сообщений его не продлевает."""
+        if self.deadline is None:
+            return None
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("шина D-Bus не ответила вовремя")
+        return left
+
     def _fill(self) -> None:
-        if self.deadline is not None:       # срок общий: поток чужих сообщений его не продлевает
-            left = self.deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError("шина D-Bus не ответила вовремя")
-            self.sock.settimeout(left)
+        self.sock.settimeout(self._left())
         data = self.sock.recv(65536)
         if not data:
             raise EOFError("шина D-Bus закрыла соединение")
@@ -173,6 +180,7 @@ class Bus:
                     w.align(8).data.append(code)
                     w.signature(sig)
                     {"u": w.u32, "g": w.signature}.get(sig, w.string)(value)
+        self.sock.settimeout(self._left())
         self.sock.sendall(bytes(w.align(8).data) + payload)
         return self.serial
 
@@ -193,7 +201,7 @@ class Bus:
             m = self.read()
             if m.kind == SIGNAL:
                 self.signals.append(m)
-        return self.signals.pop(0)
+        return self.signals.popleft()
 
     def call(self, destination: str, path: str, interface: str, member: str, signature: str | None = None,
              body: Writer | None = None) -> Message:
@@ -209,13 +217,13 @@ class Bus:
                 self.signals.append(m)
 
 
-def _connect(address: str, timeout: float | None) -> socket.socket:
+def _connect(address: str, left) -> socket.socket:
     """В адресе шины бывает несколько мест через «;»: подходит первое, где отвечают."""
     failure: Exception = NotifyError(f"непонятный адрес шины D-Bus: {address}")
     for path in _socket_paths(address):
         sock = socket.socket(socket.AF_UNIX)
         try:
-            sock.settimeout(timeout)
+            sock.settimeout(left())
             sock.connect(path)
             return sock
         except OSError as exc:
@@ -249,20 +257,25 @@ def ask_with_buttons(summary: str, body: str, buttons: list[tuple[str, str]], *,
     bus = None
     try:
         bus = Bus(address or _session_bus(), REPLY_WAIT)
-        for rule in (f"type='signal',sender='{NAME}',path='{PATH}',interface='{NAME}'",
-                     f"type='signal',sender='{DBUS}',member='NameOwnerChanged',arg0='{NAME}'"):
-            bus.call(DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch", "s", Writer().string(rule))
         # Без кнопок такое уведомление висело бы, не давая ни ответить, ни узнать команду.
-        if "actions" not in bus.call(NAME, PATH, NAME, "GetCapabilities").body.strings():
+        caps = bus.call(NAME, PATH, NAME, "GetCapabilities")
+        if caps.signature != "as" or not caps.sender or "actions" not in caps.body.strings():
             raise NotifyError("сервер уведомлений не умеет показывать кнопки")
+        # Дальше — только с тем соединением, которое ответило: имя NAME могло перейти к другому серверу.
+        server = caps.sender
+        for rule in (f"type='signal',sender='{server}',path='{PATH}',interface='{NAME}'",
+                     f"type='signal',sender='{DBUS}',member='NameOwnerChanged',arg0='{server}'"):
+            bus.call(DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch", "s", Writer().string(rule))
         w = Writer().string("claude-tabs").u32(0).string("utilities-terminal").string(summary).string(body)
         with w.array(4):
             for key, label in buttons:
                 w.string(key).string(label)
         with w.array(8):                                   # подсказки: {"urgency": критическая}
             w.align(8).string("urgency").signature("y").data.append(2)
-        reply = bus.call(NAME, PATH, NAME, "Notify", "susssasa{sv}i", w.u32(0))   # 0 — не закрывать по времени
-        nid, server = reply.body.u32(), reply.sender
+        reply = bus.call(server, PATH, NAME, "Notify", "susssasa{sv}i", w.u32(0))   # 0 — не закрывать по времени
+        nid = reply.body.u32() if reply.signature == "u" else 0
+        if not nid:
+            raise NotifyError("непонятный ответ сервера уведомлений")
     except (OSError, EOFError, NotifyError, *_MALFORMED) as exc:
         if bus:
             bus.close()
@@ -273,12 +286,13 @@ def ask_with_buttons(summary: str, body: str, buttons: list[tuple[str, str]], *,
         while True:
             # Сигнал, посланный прямо нам, шина доставит от кого угодно, поэтому смотрим на отправителя.
             m = bus.next_signal()
-            if (m.sender, m.member) == (DBUS, "NameOwnerChanged"):
+            if (m.sender, m.member, m.signature) == (DBUS, "NameOwnerChanged", "sss"):
                 _name, old = m.body.string(), m.body.string()
                 if old == server:
                     LOG.warning("уведомление пропало без ответа: сервер уведомлений завершился")
                     return None
-            elif (m.sender, m.interface) == (server, NAME) and m.member in ("ActionInvoked", "NotificationClosed"):
+            elif (m.sender, m.interface) == (server, NAME) and (m.member, m.signature) in (
+                    ("ActionInvoked", "us"), ("NotificationClosed", "uu")):
                 if m.body.u32() == nid:
                     return m.body.string() if m.member == "ActionInvoked" else None
     except (OSError, EOFError, *_MALFORMED) as exc:

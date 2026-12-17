@@ -25,6 +25,7 @@ from claude_tabs.common import Paths  # noqa: E402
 from claude_tabs.konsole import KonsoleBus  # noqa: E402
 from claude_tabs.procfs import ProcFS  # noqa: E402
 from claude_tabs.store import Store  # noqa: E402
+from tests.fake_notifications import FakeNotifications  # noqa: E402
 
 FAILS = []
 
@@ -172,8 +173,12 @@ def prompt_phase(base_env, ct, bus):
                                                                  "current_index": 0,
                                                                  "tabs": [tab("it-p1"), tab("it-p2")]}]})
     before = set(bus.services())
-    r = subprocess.run([ct, "prompt", "--delay", "0.2"], env=env, stdin=subprocess.DEVNULL,
-                       capture_output=True, text=True, timeout=180)
+    with FakeNotifications(lambda server: server.click("restore")) as server:   # своя шина: на экране ничего
+        env["CLAUDE_TABS_NOTIFY_BUS"] = server.address
+        r = subprocess.run([ct, "prompt", "--delay", "0.2"], env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=180)
+    check([s["actions"] for s in server.shown] == [["restore", "Восстановить", "dismiss", "Не нужно"]],
+          "уведомление показано один раз, с двумя кнопками")
     check(r.returncode == 0, f"prompt завершился успешно (код {r.returncode}) {r.stderr.strip()[-300:]}")
     new = sorted(set(bus.services()) - before)
     check(len(new) == 1, f"после «нажатия» открылось окно ({new})")

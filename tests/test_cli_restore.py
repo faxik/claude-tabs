@@ -139,7 +139,7 @@ class PromptConsentTest(unittest.TestCase):
         from claude_tabs import prompt
         shown = []
 
-        def ask(choice, runner=None, programs=None):
+        def ask(choice, programs=None):
             shown.append(list(programs or []))
             before_click()
             return "restore"

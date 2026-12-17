@@ -754,11 +754,10 @@ class PromptTextTest(unittest.TestCase):
         from claude_tabs.store import Choice
         sent = []
         choice = mock.Mock(spec=Choice)
-        with mock.patch.object(prompt, "body_text", lambda c, p: "Открыть? В оболочках запустятся: vim '<!--x'."), \
-                mock.patch.object(prompt.shutil, "which", lambda n: "/usr/bin/notify-send"):
-            prompt.ask(choice, runner=lambda cmd, **kw: sent.append(cmd) or mock.Mock(stdout="restore", returncode=0))
-        self.assertIn("&lt;!--x", sent[0][-1])
-        self.assertNotIn("<!--", sent[0][-1])
+        with mock.patch.object(prompt, "body_text", lambda c, p: "Открыть? В оболочках запустятся: vim '<!--x'."):
+            prompt.ask(choice, show=lambda title, body, buttons: sent.append(body))
+        self.assertIn("&lt;!--x", sent[0])
+        self.assertNotIn("<!--", sent[0])
 
 
 if __name__ == "__main__":

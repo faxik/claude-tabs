@@ -6,6 +6,7 @@ import shutil
 import subprocess
 
 from .common import LOG, fmt_time, plural
+from .notifier import NotifyError, ask_with_buttons
 from .store import Choice
 
 
@@ -40,27 +41,27 @@ def body_text(choice: Choice, programs: list[str] | None = None) -> str:
     return text
 
 
-def ask(choice: Choice, runner=subprocess.run, programs: list[str] | None = None) -> str | None:
+def ask(choice: Choice, programs: list[str] | None = None, show=ask_with_buttons) -> str | None:
     """Показать уведомление и дождаться ответа. Возвращает «restore», «dismiss»
-    или None (уведомление закрыли без выбора)."""
+    или None (уведомление закрыли без выбора либо показать его с кнопками не вышло)."""
+    # Plasma читает тело уведомления как разметку: имя файла вида «<!--» спрятало
+    # бы остаток текста, в том числе список программ, на который дают согласие.
+    body = html.escape(body_text(choice, programs), quote=False)
+    try:
+        answer = show("Вкладки Claude Code", body, [("restore", "Восстановить"), ("dismiss", "Не нужно")])
+    except NotifyError as exc:
+        LOG.warning("%s; показываю без кнопок", exc)
+        notify_result(f"{body} Команда в терминале: claude-tabs restore", urgent=True)
+        return None
+    LOG.info("уведомление: ответ %r", answer)
+    return answer
+
+
+def notify_result(text: str, urgent: bool = False, runner=subprocess.run) -> None:
+    """Уведомление без кнопок: ответа не ждёт."""
     exe = shutil.which("notify-send")
     if not exe:
-        LOG.error("нет программы notify-send (пакет libnotify-bin)")
-        return None
-    cmd = [exe, "--app-name=claude-tabs", "--icon=utilities-terminal", "--urgency=critical", "--wait",
-           "--action=restore=Восстановить", "--action=dismiss=Не нужно",
-           # Plasma читает тело уведомления как разметку: имя файла вида «<!--» спрятало
-           # бы остаток текста, в том числе список программ, на который дают согласие.
-           "Вкладки Claude Code", html.escape(body_text(choice, programs), quote=False)]
-    LOG.debug("уведомление: %s", cmd)
-    res = runner(cmd, capture_output=True, text=True)
-    action = (res.stdout or "").strip().splitlines()[-1:] or [""]
-    LOG.info("уведомление: ответ %r (код %s)", action[0], res.returncode)
-    return action[0] if action[0] in ("restore", "dismiss") else None
-
-
-def notify_result(text: str, runner=subprocess.run) -> None:
-    exe = shutil.which("notify-send")
-    if exe:
-        runner([exe, "--app-name=claude-tabs", "--icon=utilities-terminal", "Вкладки Claude Code", text],
-               capture_output=True, text=True)
+        LOG.error("нет программы notify-send (пакет libnotify-bin): %s", text)
+        return
+    runner([exe, "--app-name=claude-tabs", "--icon=utilities-terminal", *(["--urgency=critical"] if urgent else []),
+            "Вкладки Claude Code", text], capture_output=True, text=True)

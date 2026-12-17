@@ -1,0 +1,100 @@
+"""Своя шина D-Bus (настоящий dbus-daemon) и на ней поддельный сервер уведомлений.
+
+dbus-daemon проверяет каждое сообщение и отключает того, кто послал неверное, поэтому
+он же и свидетель, что claude_tabs.notifier говорит на настоящем D-Bus."""
+import shutil
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+from claude_tabs.notifier import CALL, NAME, PATH, REPLY, ERROR, SIGNAL, Bus, Writer
+
+CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={path}</listen>
+  <policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>
+"""
+NID = 42
+
+
+def available() -> bool:
+    return bool(shutil.which("dbus-daemon"))
+
+
+class FakeNotifications:
+    """react(server) вызывается, когда уведомление показано: в нём сервер отвечает
+    за человека — click(), close() или quit(). refuse — ответить ошибкой."""
+
+    def __init__(self, react=None, refuse=False, serve=True):
+        self.react, self.refuse, self.serve = react, refuse, serve
+        self.shown: list[dict] = []
+
+    def __enter__(self):
+        self.bus = None
+        try:
+            return self._start()
+        except BaseException:
+            self.__exit__()           # иначе dbus-daemon пережил бы упавший тест
+            raise
+
+    def _start(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        config = Path(self.tmp.name) / "bus.conf"
+        config.write_text(CONFIG.format(path=Path(self.tmp.name) / "bus"))
+        self.daemon = subprocess.Popen(["dbus-daemon", f"--config-file={config}", "--nofork", "--print-address=1"],
+                                       stdout=subprocess.PIPE, text=True)
+        self.address = self.daemon.stdout.readline().strip()
+        if self.serve:
+            self.bus = Bus(self.address, timeout=10)
+            self.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su",
+                          Writer().string(NAME).u32(0))
+            self.bus.sock.settimeout(None)
+            threading.Thread(target=self._loop, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        if self.bus:
+            self.bus.close()
+        self.daemon.terminate()
+        self.daemon.wait()
+        self.daemon.stdout.close()
+        self.tmp.cleanup()
+
+    def _loop(self):
+        try:
+            while True:
+                m = self.bus.read()
+                if m.kind != CALL or m.member != "Notify":
+                    continue
+                if self.refuse:
+                    self.bus.send(ERROR, destination=m.sender, reply_to=m.serial, error="org.example.Refused")
+                    continue
+                r = m.body
+                app, _replaces, icon, summary, body = r.string(), r.u32(), r.string(), r.string(), r.string()
+                end = r.u32() + r.pos
+                actions = []
+                while r.pos < end:
+                    actions.append(r.string())
+                self.shown.append({"app": app, "icon": icon, "summary": summary, "body": body, "actions": actions})
+                self.bus.send(REPLY, destination=m.sender, reply_to=m.serial, signature="u", body=Writer().u32(NID))
+                if self.react:
+                    self.react(self)
+        except (OSError, EOFError):
+            pass
+
+    def _signal(self, member, signature, body):
+        self.bus.send(SIGNAL, path=PATH, interface=NAME, member=member, signature=signature, body=body)
+
+    def click(self, key: str, nid: int = NID):
+        self._signal("ActionInvoked", "us", Writer().u32(nid).string(key))
+
+    def close(self, nid: int = NID):
+        self._signal("NotificationClosed", "uu", Writer().u32(nid).u32(2))
+
+    def quit(self):
+        """Сервер уведомлений завершился, не ответив (перезапуск Plasma)."""
+        self.bus.close()

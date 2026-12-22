@@ -14,10 +14,23 @@
 #    как при обычном запуске (PATH из .zshrc и т. п.), и в ней «claude-tabs
 #    run-tab», который для вкладки с Claude заменяет себя на «claude --resume …».
 #    Когда Claude завершится, на его месте остаётся обычная оболочка.
+# Всё это — один раз на панель плана. Когда восстановленную вкладку делят или
+# размножают вручную, Konsole запускает в новой части эту же команду; тогда (и
+# когда план уже удалён за давностью) сразу открывается обычная оболочка в
+# папке, которую выбрал Konsole: ни сессия, ни программа не запускаются.
 here=$(dirname "$(readlink -f "$0")")
 ct="$here/claude-tabs"
 wrap="$(dirname "$here")/shell"
 shell="${SHELL:-/bin/sh}"
+# Та же папка, что Paths.launch_dir в claude_tabs/common.py.
+launch="${CLAUDE_TABS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-tabs}/launch"
+opened="$launch/$1.$2.opened"
+[ -f "$launch/$1.json" ] || exec "$shell" -i
+# set -C: файл создаётся, только если его ещё нет. Если отметку не удалось
+# поставить по другой причине (диск полон), вкладка восстанавливается как обычно.
+if ! (set -C; : > "$opened") 2>/dev/null && [ -e "$opened" ]; then
+  exec "$shell" -i
+fi
 dir=$("$ct" tab-dir "$1" "$2" 2>/dev/null) && [ -d "$dir" ] && cd -- "$dir"
 # oh-my-zsh раз в две недели спрашивает «обновиться?» в первой интерактивной
 # оболочке; во вкладке, где сейчас стартует Claude, вопрос задержал бы его.

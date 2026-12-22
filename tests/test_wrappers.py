@@ -186,6 +186,66 @@ class HelperChainCase:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class HelperClaudeOnceTest(unittest.TestCase):
+    """Деление восстановленной вкладки с Claude: Konsole запускает в новой части
+    ту же команду. Сессия к тому времени может быть уже закрыта, так что защита
+    «сессия занята» не действует — помощник сам обязан сработать один раз."""
+
+    def setUp(self):
+        sys.path.insert(0, str(REPO))
+        from claude_tabs.common import Paths
+        from claude_tabs.restore import save_plan
+        self.tmp = Path(tempfile.mkdtemp(prefix="ct-once-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.work, self.other = self.tmp / "work", self.tmp / "other"
+        self.work.mkdir()
+        self.other.mkdir()
+        (self.tmp / ".bashrc").write_text("PS1='$ '\n")
+        self.out = self.tmp / "claude.log"
+        fake = self.tmp / "claude"
+        fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.out}"\n')   # записал запуск и сразу вышел
+        fake.chmod(0o755)
+        self.paths = Paths(self.tmp / "c", self.tmp / "state", self.tmp / "config")
+        self.plan = "20261221-150000-beef"
+        tab = {"kind": "claude", "cwd": str(self.work), "flags": [], "delay": 0}
+        save_plan(self.paths, {"id": self.plan, "windows": [{"tabs": [
+            {**tab, "session_id": "S1"}, {**tab, "session_id": "S2"}]}]})
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("ZDOTDIR", "CLAUDE_TABS", "BASH_ENV"))}
+        self.env.update(HOME=str(self.tmp), SHELL=shutil.which("bash"), HISTFILE=str(self.tmp / "hist"),
+                        CLAUDE_TABS_STATE_DIR=str(self.paths.state_dir), CLAUDE_CONFIG_DIR=str(self.paths.claude_dir),
+                        CLAUDE_TABS_CONFIG_DIR=str(self.paths.config_dir), CLAUDE_TABS_CLAUDE_BIN=str(fake))
+
+    def open(self, ref, cwd):
+        return run_pty([str(REPO / "bin" / "claude-tabs-tab"), self.plan, ref], self.env, str(cwd),
+                       [(b"echo PWD=$PWD\r", 1.0)], settle=3.0)
+
+    def runs(self):
+        return self.out.read_text().splitlines() if self.out.exists() else []
+
+    def test_repeat_opens_plain_shell_where_konsole_put_it(self):
+        self.assertIn(f"PWD={self.work}", self.open("w0t0", self.other))
+        self.assertEqual(self.runs(), ["--resume S1"])
+        text = self.open("w0t0", self.other)
+        self.assertEqual(self.runs(), ["--resume S1"], text)
+        self.assertIn(f"PWD={self.other}", text)
+        self.assertNotIn("claude-tabs:", text)
+        self.open("w0t1", self.other)                                # соседняя панель плана не задета
+        self.assertEqual(self.runs(), ["--resume S1", "--resume S2"])
+
+    def test_pruned_plan_opens_plain_shell(self):
+        (self.paths.launch_dir / f"{self.plan}.json").unlink()
+        text = self.open("w0t0", self.other)
+        self.assertIn(f"PWD={self.other}", text)
+        self.assertNotIn("claude-tabs:", text)
+
+    @unittest.skipIf(os.geteuid() == 0, "root пишет и в закрытую папку")
+    def test_unwritable_mark_does_not_block_restore(self):
+        self.paths.launch_dir.chmod(0o500)
+        self.addCleanup(self.paths.launch_dir.chmod, 0o700)
+        self.open("w0t0", self.other)
+        self.assertEqual(self.runs(), ["--resume S1"])
+
+
 class ZshHelperChainTest(HelperChainCase, unittest.TestCase):
     shell = "zsh"
 
